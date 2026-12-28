@@ -149,19 +149,42 @@ export function toolError(error: unknown, options: ToolErrorOptions = {}) {
   };
 }
 
+const recoverableReads = new Set(["read_doc", "get_doc", "read_database_cells", "search_docs", "export_doc_markdown"]);
+const guardedWrites = new Set(["create_doc", "create_doc_from_markdown", "append_block", "append_markdown", "add_database_row", "update_database_row"]);
+
+// Only absorb a brief transport interruption. Never replay a slow timeout or a busy queue.
+const fastFailureMs = 1000;
+
 /** Normalize every handler failure while preserving specific partial-write receipts. */
 export function withToolErrors<T extends (...args: any[]) => any>(
   handler: T,
   context: { toolName: string; authMode: "bearer" | "oauth"; readOnly: boolean },
 ) {
   return async (...args: Parameters<T>) => {
-    try {
-      const result = await handler(...args);
-      if (!result?.isError || !result.structuredContent) return result;
-      const payload = result.structuredContent;
-      return normalize(payload.error || "Tool operation failed", payload);
-    } catch (error) {
-      return normalize(error);
+    const started = performance.now();
+    const first = await attempt();
+    const failure = first?.structuredContent;
+    if (!context.readOnly || !recoverableReads.has(context.toolName) || !first?.isError ||
+        failure?.retryable !== true || (failure.causeCode ?? failure.code) !== "upstream_unavailable" ||
+        /timed out|timeout|rate limit|retry-after/i.test(failure.error) ||
+        !/\bECONNRESET\b|\b(?:HTTP|status)\s*502\b/i.test(failure.error) ||
+        performance.now() - started >= fastFailureMs) return first;
+
+    const signal = (args[1] as { signal?: AbortSignal } | undefined)?.signal;
+    if (signal?.aborted) return first;
+    await new Promise(resolve => setTimeout(resolve, 100 + Math.random() * 150));
+    if (signal?.aborted || performance.now() - started >= fastFailureMs) return first;
+    return attempt();
+
+    async function attempt() {
+      try {
+        const result = await handler(...args);
+        if (!result?.isError || !result.structuredContent) return result;
+        const payload = result.structuredContent;
+        return normalize(payload.error || "Tool operation failed", payload);
+      } catch (error) {
+        return normalize(error);
+      }
     }
 
     function normalize(error: unknown, payload?: Record<string, any>) {
@@ -176,11 +199,16 @@ export function withToolErrors<T extends (...args: any[]) => any>(
         : typeof payload?.retryable === "boolean"
           ? payload.retryable
           : transientReadOnlyFailure;
+      const uncertain = !context.readOnly && guardedWrites.has(context.toolName) &&
+        classified === "upstream_unavailable" && !String(payload?.code).startsWith("WRITE_QUEUE_");
       const result = toolError(error, {
         code: payload?.code,
         data: payload,
-        retryable,
-        recoveryGuidance: payload?.recoveryGuidance,
+        retryable: uncertain ? false : retryable,
+        recoveryGuidance: uncertain
+          ? "Write outcome unknown. Do not replay. Verify the target by stable identity and expected content first. " +
+            (payload?.recoveryGuidance ?? "")
+          : payload?.recoveryGuidance,
         details: payload?.details,
       });
       const normalized = result.structuredContent as Record<string, unknown> & { code: string };
