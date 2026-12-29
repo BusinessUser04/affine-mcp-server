@@ -76,6 +76,7 @@ changes.
 | `AFFINE_ALLOW_INSECURE_HTTP` | No | `false` | Explicitly allow a remote plain-HTTP AFFiNE URL on a trusted private network only |
 | `AFFINE_GRAPHQL_PATH` | No | `/graphql` | Override only if your AFFiNE deployment uses a custom GraphQL path |
 | `AFFINE_HEADERS_JSON` | No | none | JSON object of additional string headers sent to AFFiNE; built-in token/cookie auth takes priority |
+| `AFFINE_OPERATION_DIR` | No | unset | Absolute private directory (mode `0700`, owned by the server account, on persistent local storage) for [durable operation receipts](operations.md). Required before a write may use `operationId`; without it such a write is refused before it runs |
 | `AFFINE_WORKSPACE_ID` | No | unset | Sets the default workspace used when a tool call omits `workspaceId`; login may save a selected workspace, and an explicit per-call `workspaceId` can override it |
 | `AFFINE_LOGIN_AT_START` | No | `async` | `async` starts one shared login without blocking transport startup; `sync` requires login before startup |
 

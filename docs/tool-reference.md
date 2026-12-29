@@ -409,5 +409,10 @@ to reject stale content before mutation. The upstream persistence API has no
 compare-and-swap: independent server processes or native editors can still race;
 read back the map after a batch. See [concurrent writes](configuration-and-deployment.md#concurrent-writes).
 A failed push may have an uncertain outcome,
-so inspect the document before retrying creation. Existing malformed or shared
+so inspect the document before retrying creation. The non-idempotent writes `create_doc`, `create_doc_from_markdown`,
+`create_semantic_page`, `instantiate_template_native`, `append_block`, `append_markdown`,
+`append_semantic_section`, `replace_doc_with_markdown` and `add_database_row` also accept an
+optional `operationId` when `AFFINE_OPERATION_DIR` is set. Repeating the identical call with
+the same ID after a lost reply returns the recorded state and never applies the write twice; see
+[durable operation receipts](operations.md). Existing malformed or shared
 node ownership is rejected before persistence.

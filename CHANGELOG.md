@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Durable operation receipts, ported from upstream 3.22.1: the non-idempotent document and row writes accept an optional `operationId` when `AFFINE_OPERATION_DIR` is set. After a lost reply, a proxy 502 or a server restart, repeating the identical call with the same ID returns `operation_already_applied`, `operation_not_applied` or `operation_outcome_uncertain` from the record and never applies the write twice. Pre-dispatch rejections (stale revision, write queue full, timeout or cancel) are recorded as not applied. No new tool; calls without `operationId` are unchanged.
 - Opt-in compact `read_doc` block projections and `read_database_cells` exact rich-text key lookup. Complete scoped results include a full-content revision; ambiguous, incomplete, or changing snapshots fail closed. Existing default reads keep their response shape.
 - `AFFINE_PUBLIC_URL`: human-facing AFFiNE origin for `url` fields in tool responses, so servers that reach AFFiNE over a private address no longer return internal hostnames. API, GraphQL, WebSocket and sign-in traffic still use `AFFINE_BASE_URL`; when unset, links are unchanged. The value must be HTTPS (plain HTTP only for loopback hosts) and must not contain credentials, a query string or a fragment; `AFFINE_ALLOW_INSECURE_HTTP` does not apply to it. The startup log names the link origin.
 

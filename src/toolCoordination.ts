@@ -4,6 +4,7 @@ import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
 import { documentRevision, isDocumentRegistered, StaleDocumentRevisionError } from "./util/documentRevision.js";
 import { toolError } from "./util/mcp.js";
+import { writeNotApplied } from "./util/writeOutcome.js";
 import { writeCoordinator, WriteCoordinatorError } from "./util/writeCoordinator.js";
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
 import { disposeSnapshotDoc } from "./util/disposeDoc.js";
@@ -81,11 +82,12 @@ export function coordinateTool(
       try {
         return await writeCoordinator.run(scope, async () => {
           if (supportsRevision && args.expectedRevision !== undefined) {
-            if (!workspaceId) return toolError("workspaceId is required", { code: "invalid_arguments" });
+            if (!workspaceId) return writeNotApplied("workspaceId is required", { code: "invalid_arguments" });
             if (!sameSnapshotRevisionHandlers.has(handler)) {
               const currentRevision = await currentDocumentRevision(context.gql, workspaceId, args.docId);
               if (currentRevision !== args.expectedRevision) {
-                return toolError("Document content changed. Read it again and reconcile your edit before retrying.", {
+                // Rejected before dispatch: the operation receipt may record not_applied.
+                return writeNotApplied("Document content changed. Read it again and reconcile your edit before retrying.", {
                   code: "STALE_DOCUMENT_REVISION",
                   retryable: false,
                   details: { workspaceId, docId: args.docId, expectedRevision: args.expectedRevision, currentRevision },
@@ -97,10 +99,12 @@ export function coordinateTool(
         }, extra?.signal);
       } catch (error) {
         if (error instanceof StaleDocumentRevisionError) {
-          return toolError(error, { code: "STALE_DOCUMENT_REVISION", retryable: false, details: error.details });
+          // Raised by the revision check on the mutation snapshot, before any push.
+          return writeNotApplied(error, { code: "STALE_DOCUMENT_REVISION", retryable: false, details: error.details });
         }
         if (error instanceof WriteCoordinatorError) {
-          return toolError(error, { code: error.code, retryable: error.retryable });
+          // Queue full, timed out or cancelled: the handler never started.
+          return writeNotApplied(error, { code: error.code, retryable: error.retryable });
         }
         throw error;
       }

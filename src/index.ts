@@ -24,7 +24,9 @@ import { createToolFilter, toolAnnotationsFor } from "./toolSurface.js";
 import { toolOutputSchemaFor } from "./toolOutputSchemas.js";
 import { coordinateTool } from "./toolCoordination.js";
 import { stripSchemaDialect, withToolErrors } from "./util/mcp.js";
-import { resolveConfiguredAuth } from "./util/configuredAuth.js";
+import { resolveConfiguredAuth, withoutAuthenticationHeaders } from "./util/configuredAuth.js";
+import { createOperationRegistry } from "./operations.js";
+import { createHash } from "node:crypto";
 import {
   assertOAuthServiceWritePolicy,
   createToolFilterEnvironment,
@@ -154,6 +156,21 @@ async function buildServer() {
     authProvider: () => authSession.ready(),
   });
 
+  // Durable operation receipts (ported from upstream 3.22.1). Scope them to the
+  // AFFiNE target and the configured identity so a receipt survives a lost
+  // reply, a reconnect or a server restart. This fork uses one service identity
+  // for every MCP caller, so callers that share it share one receipt scope.
+  const authHeaders = withoutAuthenticationHeaders(gqlHeaders);
+  const operationScope = createHash("sha256").update(JSON.stringify([
+    config.graphqlEndpoint, config.authMode, configuredAuth.kind,
+    configuredAuth.email ?? sessionBearer ?? sessionCookie ?? null,
+    ...(authHeaders ? [Array.from(new Headers(authHeaders))] : []),
+  ])).digest("hex");
+  const operations = createOperationRegistry({
+    directory: process.env.AFFINE_OPERATION_DIR ?? "",
+    scope: () => authSession.hasConfiguredAuth ? operationScope : undefined,
+    fingerprintContext: [config.defaultWorkspaceId ?? null],
+  });
 
   const originalRegisterTool = (server as any).registerTool?.bind(server);
   if (typeof originalRegisterTool !== "function") {
@@ -168,15 +185,19 @@ async function buildServer() {
       const coordinated = coordinateTool(name, options?.inputSchema || {}, handler, {
         gql, endpoint: config.graphqlEndpoint, workspaceId: config.defaultWorkspaceId,
       });
+      const tracked = operations.wrap(
+        name, coordinated.inputSchema, coordinated.handler,
+        outputSchema ? (payload: unknown) => outputSchema.safeParse(payload).success : undefined,
+      );
       return originalRegisterTool(name, {
         ...options,
-        inputSchema: coordinated.inputSchema,
+        inputSchema: tracked.inputSchema,
         ...(outputSchema ? { outputSchema } : {}),
         annotations: {
           ...toolAnnotationsFor(name),
           ...(options?.annotations || {}),
         },
-      }, withToolErrors(coordinated.handler, {
+      }, withToolErrors(tracked.handler, {
         toolName: name,
         authMode: config.authMode,
         readOnly: Boolean(toolAnnotationsFor(name).readOnlyHint),
