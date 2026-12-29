@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { compactSnapshot, exactRows, projectBlocks, type ExactLookup, type Projection } from "./compactReads.js";
 import { registerMindmapTools } from "./mindmap.js";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -6330,10 +6331,28 @@ export function registerDocTools(
     getDocHandler as any
   );
 
-  const readDocHandler = async (parsed: { workspaceId?: string; docId: string; includeMarkdown?: boolean }) => {
+  const exactString = z.string().min(1).refine(value => value.trim() === value, "Expected an exact nonblank value");
+  async function compactRead<T extends object>(workspaceId: string, docId: string, project: (blocks: Y.Map<any>) => T) {
+    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+    const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    try {
+      await joinWorkspace(socket, workspaceId);
+      return await compactSnapshot(id => loadDoc(socket, workspaceId, id), workspaceId, docId, project);
+    } finally {
+      socket.disconnect();
+    }
+  }
+
+  const readDocHandler = async (parsed: Projection & { workspaceId?: string; docId: string; includeMarkdown?: boolean }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
+    }
+
+    if (parsed.blockIds !== undefined || parsed.fields !== undefined) {
+      if (parsed.includeMarkdown) throw new ToolFailure("Projection excludes whole-document Markdown.", "invalid_projection");
+      const result = await compactRead(workspaceId, parsed.docId, blocks => projectBlocks(blocks, parsed));
+      return text({ docId: parsed.docId, exists: true, ...result });
     }
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
@@ -6495,6 +6514,8 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
+        blockIds: z.array(exactString).max(4096).optional().describe("Compact read in document order. [] selects none. Missing IDs set complete=false."),
+        fields: z.array(z.enum(["id", "text", "linkedDocIds", "deltas"])).max(4).optional().describe("Select compact fields. Always includes id. Defaults to text and linkedDocIds. Incompatible with includeMarkdown=true."),
         includeMarkdown: z.boolean().optional().describe("If true, includes rendered markdown in the response. Equivalent to also calling export_doc_markdown."),
       },
     },
@@ -9099,11 +9120,19 @@ export function registerDocTools(
     workspaceId?: string;
     docId: string;
     databaseBlockId: string;
+    exactLookup?: ExactLookup;
     rowBlockIds?: string[];
     columns?: string[];
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
+    const lookup = parsed.exactLookup;
+    if (lookup !== undefined) {
+      if (parsed.rowBlockIds !== undefined || parsed.columns !== undefined || parsed.workspaceId === "") {
+        throw new ToolFailure("Exact lookup requires an unfiltered database scope.", "invalid_exact_lookup");
+      }
+      return text(await compactRead(workspaceId, parsed.docId, blocks => exactRows(blocks, parsed.databaseBlockId, lookup)));
+    }
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
       const requestedRows = parsed.rowBlockIds?.length
@@ -9177,6 +9206,10 @@ export function registerDocTools(
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
+        exactLookup: z.object({
+          keyColumnId: exactString,
+          keys: z.array(exactString).min(1).max(4096),
+        }).strict().optional().describe("Exact rich-text column ID and literal keys. No row/column filters. All matching rows in database order. Only complete=true establishes a scoped snapshot miss."),
         rowBlockIds: z.array(z.string().min(1)).optional().describe("Optional row block ID filter. Omit to return all rows."),
         columns: z.array(z.string().min(1)).optional().describe("Optional column name or ID filter."),
       },
