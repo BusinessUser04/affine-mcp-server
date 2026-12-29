@@ -85,6 +85,9 @@
     "test-workspace-discovery.mjs": "fast",
     "test-workspace-tree-cycles.mjs": "fast",
     "test-write-coordinator.mjs": "fast",
+    "test-ws-ack-recovery.mjs": "fast",
+    "test-ws-ack-review-edge-cases.mjs": "fast",
+    "test-ws-ack-root-readback.mjs": "fast",
     "test-ws-socket-isolation.mjs": "fast"
   },
   "suites": {
@@ -136,6 +139,9 @@
       "test-workspace-discovery.mjs",
       "test-workspace-tree-cycles.mjs",
       "test-write-coordinator.mjs",
+      "test-ws-ack-recovery.mjs",
+      "test-ws-ack-review-edge-cases.mjs",
+      "test-ws-ack-root-readback.mjs",
       "test-ws-socket-isolation.mjs"
     ],
     "e2e": [

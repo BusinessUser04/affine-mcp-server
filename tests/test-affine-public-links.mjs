@@ -206,7 +206,7 @@ async function startFakeAffine({ workspaceId, snapshots }) {
       const start = packet.indexOf("[");
       const ackId = packet.slice(2, start);
       const [event, payload = {}] = JSON.parse(packet.slice(start));
-      if (event === "space:join") return socket.send(`43${ackId}[]`);
+      if (event === "space:join") return socket.send(`43${ackId}${JSON.stringify([{ data: { success: true, clientId: "fixture" } }])}`);
       if (event === "space:push-doc-update") {
         if (seen.failPushes) {
           return socket.send(`43${ackId}${JSON.stringify([{ error: { name: "SYNC_FAILED", message: "simulated" } }])}`);
@@ -217,11 +217,11 @@ async function startFakeAffine({ workspaceId, snapshots }) {
         Y.applyUpdate(doc, Buffer.from(payload.update, "base64"));
         snapshots.set(payload.docId, Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64"));
         doc.destroy();
-        return socket.send(`43${ackId}${JSON.stringify([{ data: { timestamp: 2 } }])}`);
+        return socket.send(`43${ackId}${JSON.stringify([{ data: { accepted: true, timestamp: 2 } }])}`);
       }
       if (event === "space:load-doc") {
         const snap = snapshots.get(payload.docId);
-        socket.send(`43${ackId}${JSON.stringify([{ data: snap === undefined ? {} : { missing: snap } }])}`);
+        socket.send(`43${ackId}${JSON.stringify([snap === undefined ? { error: { name: "DOC_NOT_FOUND", message: "Document not found" } } : { data: { missing: snap } }])}`);
       }
     });
   });

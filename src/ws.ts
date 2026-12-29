@@ -34,6 +34,19 @@ function deleteRejected(ack: any): boolean {
     || ack?.data?.success === false;
 }
 
+class WorkspaceUpdateRejected extends Error {}
+
+class WorkspaceAckFailure extends Error {
+  constructor(
+    readonly event: string,
+    readonly sent: boolean,
+    message: string,
+  ) {
+    super(message);
+    this.name = "WorkspaceAckFailure";
+  }
+}
+
 function emitWithAck<T>(
   socket: WorkspaceSocket,
   event: string,
@@ -43,26 +56,52 @@ function emitWithAck<T>(
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
-    const timeout = setTimeout(() => {
+    let sent = false;
+    const cleanup = () => {
+      clearTimeout(timeout);
+      socket.off?.("disconnect", onDisconnect);
+    };
+    const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
-      reject(new Error(`${event} timeout after ${timeoutMs}ms`));
+      cleanup();
+      reject(error);
+    };
+    const onDisconnect = () => {
+      fail(new WorkspaceAckFailure(event, sent, `${event} failed: socket disconnected before acknowledgement`));
+    };
+    const timeout = setTimeout(() => {
+      fail(new WorkspaceAckFailure(event, sent, `${event} timeout after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    socket.emit(event, payload, (ack: any) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      try {
-        resolve(onAck(ack));
-      } catch (err) {
-        if (err instanceof Error && ack?.error) {
-          if (typeof ack.error.name === "string" && ack.error.name.trim()) err.name = ack.error.name;
-          if (ack.error.code !== undefined) Object.assign(err, { code: ack.error.code });
+    socket.on?.("disconnect", onDisconnect);
+    // A per-call socket must never queue a packet for a lost join session.
+    if (socket.connected === false) {
+      onDisconnect();
+      return;
+    }
+    try {
+      sent = true;
+      socket.emit(event, payload, (ack: any) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          resolve(onAck(ack));
+        } catch (err) {
+          if (err instanceof Error && ack?.error && !(err instanceof WorkspaceAckFailure) && !(err instanceof ToolFailure)) {
+            if (typeof ack.error.name === "string" && ack.error.name.trim()) err.name = ack.error.name;
+            if (ack.error.code !== undefined) Object.assign(err, { code: ack.error.code });
+            if (ack.error.status !== undefined) Object.assign(err, { status: ack.error.status });
+            if (ack.error.type !== undefined) Object.assign(err, { type: ack.error.type });
+          }
+          reject(err);
         }
-        reject(err);
-      }
-    });
+      });
+    } catch {
+      // The transport may have emitted before throwing; do not infer non-delivery.
+      fail(new WorkspaceAckFailure(event, sent, `${event} failed while emitting before acknowledgement`));
+    }
   });
 }
 
@@ -140,11 +179,27 @@ export async function joinWorkspace(socket: WorkspaceSocket, workspaceId: string
     (ack) => {
       const message = ackErrorMessage(ack, "join failed");
       if (message) throw new Error(message);
+      if (ack?.data?.success !== true || typeof ack.data.clientId !== "string" || !ack.data.clientId) {
+        throw new WorkspaceAckFailure("space:join", true, "space:join did not return an explicit success acknowledgement");
+      }
     },
   );
 }
 
 type LoadDocResult = { missing?: string; state?: string; timestamp?: number; notFound?: true };
+
+function isCanonicalBase64(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0
+    && Buffer.from(value, "base64").toString("base64") === value;
+}
+
+function invalidLoadAck(): ToolFailure {
+  return new ToolFailure(
+    "space:load-doc returned neither a valid document snapshot nor an explicit DOC_NOT_FOUND acknowledgement.",
+    "workspace_doc_ack_invalid",
+    "Read the same document again after checking AFFiNE connectivity. This is an unconfirmed read, not proof that the document is absent.",
+  );
+}
 
 export async function loadDoc(socket: WorkspaceSocket, workspaceId: string, docId: string): Promise<LoadDocResult> {
   return emitWithAck<LoadDocResult>(
@@ -153,10 +208,19 @@ export async function loadDoc(socket: WorkspaceSocket, workspaceId: string, docI
     { spaceType: 'workspace', spaceId: workspaceId, docId },
     (ack) => {
       if (ack?.error) {
-        if (ack.error.name === 'DOC_NOT_FOUND') return { notFound: true };
+        if (ack.error.name === 'DOC_NOT_FOUND') {
+          if (ack.data !== undefined) throw invalidLoadAck();
+          return { notFound: true };
+        }
         throw new Error(ackErrorMessage(ack, "load-doc failed") || "load-doc failed");
       }
-      return ack?.data || {};
+      const data = ack?.data;
+      if (!data || !isCanonicalBase64(data.missing)
+        || (data.state !== undefined && !isCanonicalBase64(data.state))
+        || (data.timestamp !== undefined && (typeof data.timestamp !== "number" || !Number.isFinite(data.timestamp) || data.timestamp < 0))) {
+        throw invalidLoadAck();
+      }
+      return data;
     },
   );
 }
@@ -165,10 +229,14 @@ function findWorkspacePage(doc: Y.Doc, docId: string): Y.Map<any> | undefined {
   const pages = doc.getMap("meta").get("pages");
   if (!(pages instanceof Y.Array)) return undefined;
 
+  let match: Y.Map<any> | undefined;
   for (const page of pages) {
-    if (page instanceof Y.Map && page.get("id") === docId) return page;
+    if (page instanceof Y.Map && page.get("id") === docId) {
+      if (match) throw new Error("Document registration is ambiguous: duplicate workspace page IDs.");
+      match = page;
+    }
   }
-  return undefined;
+  return match;
 }
 
 function updateHasChanges(updateBase64: string): boolean {
@@ -180,25 +248,98 @@ function updateHasChanges(updateBase64: string): boolean {
   }
 }
 
+function isAmbiguousPushError(error: unknown): boolean {
+  if (error instanceof WorkspaceAckFailure) return true;
+  if (!(error instanceof Error)) return true;
+  // The gateway may persist before returning any error ACK. Only explicitly
+  // refused writes are authoritative; internal or storage failures, and
+  // unfamiliar/untyped errors, cannot prove that data did not persist.
+  if (error instanceof WorkspaceUpdateRejected) return false;
+  const name = error.name;
+  const { code, status, type } = error as Error & { code?: unknown; status?: unknown; type?: unknown };
+  const denialType = /^(SPACE_ACCESS_DENIED|DOC_ACTION_DENIED|ACCESS_DENIED)$/.test(name) ? "NO_PERMISSION"
+    : /^(NOT_IN_SPACE|DOC_UPDATE_BLOCKED)$/.test(name) ? "ACTION_FORBIDDEN" : undefined;
+  if (denialType !== undefined
+      && (code === undefined || code === "Forbidden")
+      && (status === undefined || status === 403)
+      && (type === undefined || type === denialType)) return false;
+  return true;
+}
+
+async function verifyAppliedUpdate(
+  socket: WorkspaceSocket,
+  workspaceId: string,
+  docId: string,
+  updateBase64: string,
+): Promise<number | undefined> {
+  // One fresh readback on the still-joined socket only. Never replay the update
+  // to AFFiNE; the following merge occurs on a local disposable document.
+  if (socket.connected === false) return undefined;
+  const doc = new Y.Doc();
+  try {
+    const snapshot = await loadDoc(socket, workspaceId, docId);
+    if (!snapshot.missing || typeof snapshot.timestamp !== "number"
+      || !Number.isFinite(snapshot.timestamp) || snapshot.timestamp <= 0) return undefined;
+    Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+    if (doc.store.pendingStructs || doc.store.pendingDs) return undefined;
+    const before = Buffer.from(Y.encodeStateAsUpdate(doc));
+    Y.applyUpdate(doc, Buffer.from(updateBase64, "base64"));
+    if (doc.store.pendingStructs || doc.store.pendingDs) return undefined;
+    // Compare full state, not a state vector (deletion-only updates are invisible
+    // to state vectors). A changed local merge proves readback is incomplete.
+    return before.equals(Buffer.from(Y.encodeStateAsUpdate(doc))) ? snapshot.timestamp : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    disposeSnapshotDoc(doc);
+  }
+}
+
 async function pushDocUpdateRaw(
   socket: WorkspaceSocket,
   workspaceId: string,
   docId: string,
   updateBase64: string,
+  confirmAmbiguous = true,
 ): Promise<number> {
-  return emitWithAck<number>(
-    socket,
-    'space:push-doc-update',
-    { spaceType: 'workspace', spaceId: workspaceId, docId, update: updateBase64 },
-    (ack) => {
-      const message = ackErrorMessage(ack, "push-doc-update failed");
-      if (message) throw new Error(message);
-      const timestamp = ack?.data?.timestamp;
-      return typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0
-        ? timestamp
-        : Date.now();
-    },
-  );
+  try {
+    return await emitWithAck<number>(
+      socket,
+      'space:push-doc-update',
+      { spaceType: 'workspace', spaceId: workspaceId, docId, update: updateBase64 },
+      (ack) => {
+        const message = ackErrorMessage(ack, "push-doc-update failed");
+        if (message) {
+          if (ack.data !== undefined) throw new WorkspaceAckFailure("space:push-doc-update", true, "space:push-doc-update acknowledgement contained conflicting error and data");
+          throw new Error(message);
+        }
+        if (ack?.data?.accepted === false) throw new WorkspaceUpdateRejected("AFFiNE did not accept the document update.");
+        const timestamp = ack?.data?.timestamp;
+        if (ack?.data?.accepted !== true || typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp <= 0) {
+          throw new WorkspaceAckFailure("space:push-doc-update", true, "space:push-doc-update acknowledgement did not explicitly accept the update with a server timestamp");
+        }
+        return timestamp;
+      },
+    );
+  } catch (error) {
+    if (!isAmbiguousPushError(error)) throw error;
+    if (error instanceof WorkspaceAckFailure && !error.sent) {
+      throw new ToolFailure(
+        `Document ${docId} update was not sent because its socket was disconnected.`,
+        "workspace_write_not_sent",
+        "Read the current document and recheck the intended edit before taking further action.",
+      );
+    }
+    if (confirmAmbiguous) {
+      const confirmed = await verifyAppliedUpdate(socket, workspaceId, docId, updateBase64);
+      if (confirmed !== undefined) return confirmed;
+    }
+    throw new ToolFailure(
+      `Document ${docId} write outcome unknown: the server acknowledgement or exact readback was not confirmed.`,
+      "workspace_write_outcome_unknown",
+      `Do not retry the write. Read document ${docId} in workspace ${workspaceId} and reconcile the intended change first.`,
+    );
+  }
 }
 
 async function workspacePageHasUpdatedDate(
@@ -213,6 +354,7 @@ async function workspacePageHasUpdatedDate(
   const doc = new Y.Doc();
   try {
     Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+    if (doc.store.pendingStructs || doc.store.pendingDs) return false;
     const page = findWorkspacePage(doc, docId);
     const currentDate = page?.get("updatedDate");
     return typeof currentDate === "number" && currentDate >= updatedDate;
@@ -222,7 +364,13 @@ async function workspacePageHasUpdatedDate(
 }
 
 /** Keep permanent acknowledgement identities authoritative over message fallbacks. */
+class WorkspaceMetadataPushFailure extends Error {}
+
 function isTransientWorkspaceMetadataError(error: unknown): boolean {
+  if (error instanceof WorkspaceMetadataPushFailure) return false;
+  if (error instanceof WorkspaceAckFailure) {
+    return error.event === "space:load-doc" && /^space:load-doc timeout after \d+ms$/.test(error.message);
+  }
   if (!(error instanceof Error)) return false;
   let transientIdentity = false;
   for (const identity of [error.name, (error as { code?: unknown }).code]) {
@@ -235,8 +383,7 @@ function isTransientWorkspaceMetadataError(error: unknown): boolean {
     }
   }
   return transientIdentity
-    || /^Too many concurrent writings[.!]?$/i.test(error.message)
-    || /^space:(load-doc|push-doc-update) timeout after \d+ms$/.test(error.message);
+    || /^space:load-doc timeout after \d+ms$/.test(error.message);
 }
 
 async function updateWorkspacePageUpdatedDate(
@@ -256,6 +403,7 @@ async function updateWorkspacePageUpdatedDate(
         const doc = new Y.Doc();
         try {
           Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+          if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("Workspace root snapshot contains unresolved Yjs dependencies.");
           const page = findWorkspacePage(doc, docId);
           if (!page) throw new Error("Document is not registered in workspace page metadata.");
 
@@ -266,7 +414,7 @@ async function updateWorkspacePageUpdatedDate(
           page.set("updatedDate", updatedDate);
           const update = Buffer.from(Y.encodeStateAsUpdate(doc, previousState)).toString("base64");
           try {
-            await pushDocUpdateRaw(socket, workspaceId, workspaceId, update);
+            await pushDocUpdateRaw(socket, workspaceId, workspaceId, update, false);
             return;
           } catch (error) {
             try {
@@ -274,7 +422,8 @@ async function updateWorkspacePageUpdatedDate(
             } catch {
               // Preserve the write error when readback cannot confirm it.
             }
-            throw error;
+            // This is a metadata push outcome, not a read failure; no retry.
+            throw new WorkspaceMetadataPushFailure(error instanceof Error ? error.message : "Workspace metadata update was not confirmed.");
           }
         } finally {
           disposeSnapshotDoc(doc);

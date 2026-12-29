@@ -70,10 +70,10 @@ async function startFakeAffine(snapshots) {
       const start = packet.indexOf("[");
       const ackId = packet.slice(2, start);
       const [event, payload = {}] = JSON.parse(packet.slice(start));
-      if (event === "space:join") return socket.send(`43${ackId}[]`);
+      if (event === "space:join") return socket.send(`43${ackId}${JSON.stringify([{ data: { success: true, clientId: "fixture" } }])}`);
       if (event === "space:load-doc") {
         const snap = snapshots.get(payload.docId);
-        socket.send(`43${ackId}${JSON.stringify([{ data: snap === undefined ? {} : { missing: snap } }])}`);
+        socket.send(`43${ackId}${JSON.stringify([snap === undefined ? { error: { name: "DOC_NOT_FOUND", message: "Document not found" } } : { data: { missing: snap } }])}`);
       }
     });
   });

@@ -41,7 +41,7 @@ async function startFakeAffineSocketServer() {
       const [event, payload = {}] = JSON.parse(packet.slice(start));
       if (event === "space:join") {
         joined.add(payload.spaceId);
-        return socket.send(`43${ackId}[]`);
+        return socket.send(`43${ackId}${JSON.stringify([{ data: { success: true, clientId: "fixture" } }])}`);
       }
       if (event === "space:load-doc") {
         if (!joined.has(payload.spaceId)) {
@@ -49,7 +49,7 @@ async function startFakeAffineSocketServer() {
             error: { name: "NOT_IN_SPACE", message: `You should join in Space ${payload.spaceId} before broadcasting messages.` },
           }])}`);
         }
-        return socket.send(`43${ackId}${JSON.stringify([{ data: {} }])}`);
+        return socket.send(`43${ackId}${JSON.stringify([{ data: { missing: "AAA=" } }])}`);
       }
     });
   });
@@ -85,7 +85,7 @@ try {
     await Promise.all([joinWorkspace(a, WORKSPACE_ID), joinWorkspace(b, WORKSPACE_ID)]);
     a.disconnect();
     const result = await loadDoc(b, WORKSPACE_ID, "doc-1");
-    assert.deepEqual(result, {}, "joined socket must keep working after a sibling call disconnects");
+    assert.deepEqual(result, { missing: "AAA=" }, "joined socket must keep working after a sibling call disconnects");
     assert.equal(b.connected, true, "sibling disconnect must not disconnect this socket");
   } finally {
     a.disconnect();
@@ -104,7 +104,7 @@ try {
     }
   };
   const results = await Promise.all([toolCall(), toolCall(), toolCall()]);
-  for (const result of results) assert.deepEqual(result, {});
+  for (const result of results) assert.deepEqual(result, { missing: "AAA=" });
 
   // 4. A server-side drop must NOT auto-reconnect: the join state died with
   //    the connection, so a reconnected socket would only produce
@@ -121,8 +121,8 @@ try {
     assert.equal(server.seen.connections, connectionsBeforeDrop, "no new connection may be opened after a drop");
     await assert.rejects(
       loadDoc(victim, WORKSPACE_ID, "doc-3"),
-      /space:load-doc timeout/,
-      "an emit after a drop must fail by timeout, not reach the server joinless",
+      /space:load-doc failed: socket disconnected/,
+      "an emit after a drop must fail immediately, not reach the server joinless",
     );
   } finally {
     victim.disconnect();

@@ -1078,15 +1078,31 @@ export async function deleteDocFromWorkspace(
 
   const workspaceDoc = new Y.Doc();
   Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+  if (workspaceDoc.store.pendingStructs || workspaceDoc.store.pendingDs) {
+    throw new ToolFailure("Workspace registration snapshot contains unresolved Yjs dependencies. No deletion attempted.", "workspace_doc_ack_invalid", "Read the workspace and document before requesting deletion again.");
+  }
   const pages = workspaceDoc.getMap("meta").get("pages") as Y.Array<Y.Map<any>> | undefined;
   let metadataIndex = -1;
   pages?.forEach((page: Y.Map<any>, index: number) => {
-    if (metadataIndex < 0 && page instanceof Y.Map && page.get("id") === docId) {
+    if (page instanceof Y.Map && page.get("id") === docId) {
+      if (metadataIndex >= 0) throw new ToolFailure("Duplicate workspace page registrations. No deletion attempted.", "doc_content_state_unconfirmed", "Reconcile the duplicate registrations before requesting deletion again.");
       metadataIndex = index;
     }
   });
 
-  const contentSnapshot = await loadDoc(socket, workspaceId, docId);
+  let contentSnapshot;
+  try {
+    contentSnapshot = await loadDoc(socket, workspaceId, docId);
+  } catch (error) {
+    if (error instanceof ToolFailure && error.code === "workspace_doc_ack_invalid") {
+      throw new ToolFailure(
+        `Document ${docId} did not return content or an explicit DOC_NOT_FOUND response. No deletion was attempted.`,
+        "doc_content_state_unconfirmed",
+        "Check AFFiNE connectivity and read the document before requesting deletion again.",
+      );
+    }
+    throw error;
+  }
   const metadataExisted = metadataIndex >= 0;
   const contentExisted = typeof contentSnapshot.missing === "string";
   if (!contentExisted && contentSnapshot.notFound !== true) {
@@ -1122,8 +1138,11 @@ export async function deleteDocFromWorkspace(
       await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(workspaceDelta).toString("base64"));
       metadataRemoved = true;
     } catch (error) {
+      const unknown = error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown";
       return toolError(error, {
         code: "doc_metadata_delete_failed",
+        retryable: false,
+        ...(unknown ? { recoveryGuidance: `Do not retry document deletion. Workspace registration removal was not confirmed and no content delete was attempted. Read workspace ${workspaceId} and document ${docId} to reconcile first.` } : {}),
         data: {
           kind: "doc.delete",
           status: "failed",
@@ -1133,6 +1152,7 @@ export async function deleteDocFromWorkspace(
           alreadyAbsent: false,
           metadataExisted: true,
           metadataRemoved: false,
+          ...(unknown ? { metadataRemovalConfirmed: false, warnings: ["Workspace metadata removal outcome unknown; metadataRemoved=false means not confirmed, not proven retained."] } : {}),
           contentExisted,
           contentDeleted: false,
           contentDeleteAcknowledged: false,
@@ -1217,6 +1237,7 @@ function workspacePageHasCanonicalTrashState(page: Y.Map<any>, inTrash: boolean)
 }
 
 export function isRetryableTrashStateError(error: unknown): boolean {
+  if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") return false;
   const message = error instanceof Error ? error.message : String(error);
   if (/\b(?:unauthenticated|unauthorized|forbidden|permission denied|access denied)\b/i.test(message)) {
     return false;
@@ -5158,6 +5179,20 @@ export function registerDocTools(
       cause: unknown;
     },
   ): Promise<void> {
+    // The transport already performed its exact, bounded readback. A missing
+    // or stale snapshot must not trigger creation replay or a new CRDT delta.
+    // Keep the generated doc ID so the caller can explicitly reconcile later.
+    if (input.cause instanceof ToolFailure && input.cause.code === "workspace_write_outcome_unknown") {
+      throw new DocumentCreationError({
+        workspaceId: input.workspaceId,
+        docId: input.docId,
+        title: input.title,
+        stage: input.stage,
+        contentPersisted: input.stage === "metadata" ? true : null,
+        metadataPersisted: null,
+        cause: input.cause,
+      });
+    }
     let lastError = input.cause;
     let state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
     if (state.contentPersisted === true && state.metadataPersisted === true) {
@@ -5176,6 +5211,12 @@ export function registerDocTools(
           input.contentUpdateBase64,
         );
       } catch (error) {
+        if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") {
+          throw new DocumentCreationError({
+            workspaceId: input.workspaceId, docId: input.docId, title: input.title,
+            stage: "content", contentPersisted: null, metadataPersisted: null, cause: error,
+          });
+        }
         lastError = error;
       }
       state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
@@ -5193,6 +5234,12 @@ export function registerDocTools(
           input.metadataUpdateBase64,
         );
       } catch (error) {
+        if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") {
+          throw new DocumentCreationError({
+            workspaceId: input.workspaceId, docId: input.docId, title: input.title,
+            stage: "metadata", contentPersisted: true, metadataPersisted: null, cause: error,
+          });
+        }
         lastError = error;
       }
       try {
@@ -5204,6 +5251,12 @@ export function registerDocTools(
           creatorTransport,
         );
       } catch (error) {
+        if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") {
+          throw new DocumentCreationError({
+            workspaceId: input.workspaceId, docId: input.docId, title: input.title,
+            stage: "metadata", contentPersisted: true, metadataPersisted: null, cause: error,
+          });
+        }
         lastError = error;
       }
       state = await probeDocumentCreation(socket, input.workspaceId, input.docId);

@@ -121,7 +121,9 @@ class FakeWorkspaceSocket {
           this.staleWorkspaceUpdate = Buffer.from(Y.encodeStateAsUpdate(this.workspaceDoc)).toString("base64");
           Y.applyUpdate(this.workspaceDoc, Buffer.from(payload.update, "base64"));
         }
-        ack?.({ data: { timestamp: 2 } });
+        if (this.pushMode === "commit-error") {
+          ack?.({ error: { name: "FAILED_TO_SAVE_UPDATES", status: 500, message: "after commit failed" } });
+        } else ack?.({ data: { accepted: true, timestamp: 2 } });
         return;
       }
 
@@ -401,9 +403,19 @@ async function testDocumentReceipts() {
   const metadataFailure = assertStableFailure(metadataFailureResult, "doc_metadata_delete_failed");
   assert.equal(metadataFailure.metadataRemoved, false);
   assert.equal(metadataFailure.contentDeleted, false);
-  assert.match(metadataFailure.error, /workspace metadata sync failed/);
+  assert.match(metadataFailure.error, /write outcome unknown/);
+  assert.equal(metadataFailure.metadataRemovalConfirmed, false);
+  assert.match(metadataFailure.recoveryGuidance, /Do not retry document deletion/);
   assert.equal(metadataFailureSocket.events.some(entry => entry.event === "space:delete-doc"), false);
   assert.deepEqual(metadataFailureSocket.pageIds(), ["doc-1"]);
+
+  const commitErrorStale = new FakeWorkspaceSocket({ pushMode: "commit-error", staleWorkspaceReadsAfterPush: 1 });
+  const unknownCommit = assertStableFailure(await deleteDocFromWorkspace(commitErrorStale, "workspace-1", "doc-1"), "doc_metadata_delete_failed");
+  assert.equal(unknownCommit.metadataRemovalConfirmed, false);
+  assert.match(unknownCommit.recoveryGuidance, /Do not retry document deletion/);
+  assert.deepEqual(commitErrorStale.pageIds(), [], "metadata really committed despite stale read");
+  assert.equal(commitErrorStale.events.filter(entry => entry.event === "space:push-doc-update").length, 1);
+  assert.equal(commitErrorStale.events.some(entry => entry.event === "space:delete-doc"), false);
 
   const alreadyAbsentSocket = new FakeWorkspaceSocket({
     metadataExists: false,
@@ -510,7 +522,7 @@ async function testDocumentTrashReceipts() {
   );
   await assert.rejects(
     setDocTrashState(new FakeWorkspaceSocket({ pushMode: "error" }), "workspace-1", "doc-1", true),
-    /workspace metadata sync failed/,
+    error => error.code === "workspace_write_outcome_unknown" && !isRetryableTrashStateError(error),
   );
 
   assert.equal(isRetryableTrashStateError(new Error("workspace metadata sync failed")), true);
