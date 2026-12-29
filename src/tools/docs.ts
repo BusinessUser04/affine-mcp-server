@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { compactSnapshot, exactRows, projectBlocks, type ExactLookup, type Projection } from "./compactReads.js";
 import { registerMindmapTools } from "./mindmap.js";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -30,7 +31,8 @@ import {
   requireMatchingConfirmation,
 } from "../util/inputSchemas.js";
 import { secureAffineId, secureRandomInt31 } from "../util/random.js";
-import { documentRevision, isDocumentRegistered } from "../util/documentRevision.js";
+import { documentRevision, isDocumentRegistered, loadRevisionCheckedDocument } from "../util/documentRevision.js";
+import { sameSnapshotRevisionHandler } from "../toolCoordination.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
   wsUrlFromGraphQLEndpoint,
@@ -55,6 +57,8 @@ import { buildMarkdownFrontmatter } from "../markdown/safety.js";
 import type { MarkdownOperation, MarkdownRenderableBlock, TextDelta } from "../markdown/types.js";
 import { addOrganizeLinkToFolder } from "./organize.js";
 import { ALL_TOOLS } from "../toolSurface.js";
+import { affineDocUrl, affineLinkBaseUrl, affineWorkspaceUrl } from "../affineLinks.js";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import {
   type Bound,
   DEFAULT_NOTE_XYWH,
@@ -105,6 +109,10 @@ export type WorkspaceListDocsConnection = {
   edges: Array<{ cursor: string; node: Record<string, unknown> }>;
 };
 
+// Upper bound on list_workspace_tree output nodes; with spanning-tree
+// expansion a workspace of N docs emits at most N expanded nodes plus leaf
+// references, so this only triggers on extreme link graphs.
+const MAX_TREE_NODES = 20_000;
 const MAX_WORKSPACE_LIST_DOCS_PAGE_SIZE = 200;
 const DEFAULT_WORKSPACE_LIST_DOCS_PAGE_SIZE = 50;
 const MAX_WORKSPACE_LIST_DOCS_OFFSET = 1_000_000;
@@ -485,6 +493,8 @@ type DatabaseIntentColumnSpec = {
   type: "rich-text" | "select" | "multi-select" | "number" | "checkbox" | "link" | "date";
   options?: string[];
   width?: number;
+  decimal?: number;
+  format?: DatabaseNumberFormat;
 };
 type DatabaseIntentPreset = {
   title: string;
@@ -494,6 +504,234 @@ type DatabaseIntentPreset = {
   starterRows: DatabaseIntentSeedRow[];
 };
 const DATABASE_COLUMN_TYPE_VALUES = ["title", "rich-text", "select", "multi-select", "number", "checkbox", "link", "date"] as const;
+// Mirrors AFFiNE's number property preset (blocksuite/affine/data-view/src/property-presets/number).
+export const DATABASE_NUMBER_FORMAT_VALUES = [
+  "number",
+  "numberWithCommas",
+  "percent",
+  "currencyYen",
+  "currencyINR",
+  "currencyCNY",
+  "currencyUSD",
+  "currencyEUR",
+  "currencyGBP",
+] as const;
+export type DatabaseNumberFormat = typeof DATABASE_NUMBER_FORMAT_VALUES[number];
+const DatabaseNumberFormat = z.enum(DATABASE_NUMBER_FORMAT_VALUES);
+export const DATABASE_NUMBER_DECIMAL_MIN = 0;
+export const DATABASE_NUMBER_DECIMAL_MAX = 8;
+export const DATABASE_NUMBER_DEFAULT_DECIMAL = 0;
+export const DATABASE_NUMBER_DEFAULT_FORMAT: DatabaseNumberFormat = "number";
+const DATABASE_KNOWN_COLUMN_TYPES = new Set<string>(DATABASE_COLUMN_TYPE_VALUES);
+
+export const DATABASE_SELECT_COLORS = [
+  "var(--affine-tag-blue)", "var(--affine-tag-green)", "var(--affine-tag-red)",
+  "var(--affine-tag-orange)", "var(--affine-tag-purple)", "var(--affine-tag-yellow)",
+  "var(--affine-tag-teal)", "var(--affine-tag-pink)", "var(--affine-tag-gray)",
+];
+
+export type DatabaseColumnDataInput = {
+  options?: string[];
+  decimal?: number;
+  format?: DatabaseNumberFormat;
+};
+
+export type DatabaseColumnDataInspection = {
+  status: "ok" | "missing" | "invalid" | "unsupported";
+  issues: string[];
+  summary: Record<string, unknown>;
+};
+
+function databaseDataField(data: unknown, key: string): unknown {
+  if (data instanceof Y.Map) return data.get(key);
+  if (isPlainObjectRecord(data)) return data[key];
+  return undefined;
+}
+
+function databaseDataJson(data: unknown): Record<string, unknown> {
+  if (data instanceof Y.Map) return data.toJSON();
+  if (isPlainObjectRecord(data)) return { ...data };
+  return {};
+}
+
+function isValidDatabaseNumberDecimal(value: unknown): value is number {
+  return typeof value === "number"
+    && Number.isInteger(value)
+    && value >= DATABASE_NUMBER_DECIMAL_MIN
+    && value <= DATABASE_NUMBER_DECIMAL_MAX;
+}
+
+function isValidDatabaseNumberFormat(value: unknown): value is DatabaseNumberFormat {
+  return typeof value === "string" && (DATABASE_NUMBER_FORMAT_VALUES as readonly string[]).includes(value);
+}
+
+/** Convert plain JSON into nested Yjs maps/arrays, the shape AFFiNE stores column settings in. */
+function jsonToYValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    const array = new Y.Array<any>();
+    array.push(value.map(jsonToYValue));
+    return array;
+  }
+  if (isPlainObjectRecord(value)) {
+    const map = new Y.Map<any>();
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) map.set(key, jsonToYValue(entry));
+    }
+    return map;
+  }
+  return value;
+}
+
+/** The `data` AFFiNE writes when a user creates a column of this type in the UI. */
+export function defaultDatabaseColumnDataJson(
+  type: string,
+  input: DatabaseColumnDataInput = {},
+  generateOptionId: () => string = secureAffineId,
+): Record<string, unknown> {
+  switch (type) {
+    case "select":
+    case "multi-select":
+      return {
+        options: (input.options ?? []).map((value, index) => ({
+          id: generateOptionId(),
+          value,
+          color: DATABASE_SELECT_COLORS[index % DATABASE_SELECT_COLORS.length],
+        })),
+      };
+    case "number":
+      return {
+        decimal: input.decimal ?? DATABASE_NUMBER_DEFAULT_DECIMAL,
+        format: input.format ?? DATABASE_NUMBER_DEFAULT_FORMAT,
+      };
+    default:
+      return {};
+  }
+}
+
+/** Build a database column Y.Map with the settings block AFFiNE's UI requires. */
+export function createDatabaseColumnDefinition(input: {
+  id: string;
+  name: string;
+  type: string;
+  width?: number;
+} & DatabaseColumnDataInput): Y.Map<any> {
+  const column = new Y.Map<any>();
+  column.set("id", input.id);
+  column.set("name", input.name);
+  column.set("type", input.type);
+  column.set("width", input.width ?? 200);
+  column.set("data", jsonToYValue(defaultDatabaseColumnDataJson(input.type, input)));
+  return column;
+}
+
+/** Report whether a column's `data` has the shape AFFiNE's renderers and header menu expect. */
+export function inspectDatabaseColumnData(type: string, data: unknown): DatabaseColumnDataInspection {
+  if (!DATABASE_KNOWN_COLUMN_TYPES.has(type)) {
+    return { status: "unsupported", issues: [], summary: {} };
+  }
+  if (data === undefined || data === null) {
+    return { status: "missing", issues: ["data is missing"], summary: {} };
+  }
+  if (!(data instanceof Y.Map) && !isPlainObjectRecord(data)) {
+    return { status: "invalid", issues: ["data is not an object"], summary: {} };
+  }
+
+  const issues: string[] = [];
+  const summary: Record<string, unknown> = {};
+  if (type === "select" || type === "multi-select") {
+    const options = databaseDataField(data, "options");
+    if (options instanceof Y.Array || Array.isArray(options)) {
+      summary.optionCount = options.length;
+    } else {
+      issues.push("data.options is not an array");
+    }
+  } else if (type === "number") {
+    const decimal = databaseDataField(data, "decimal");
+    const format = databaseDataField(data, "format");
+    summary.decimal = decimal ?? null;
+    summary.format = format ?? null;
+    if (!isValidDatabaseNumberDecimal(decimal)) {
+      issues.push(`data.decimal must be an integer from ${DATABASE_NUMBER_DECIMAL_MIN} to ${DATABASE_NUMBER_DECIMAL_MAX}`);
+    }
+    if (!isValidDatabaseNumberFormat(format)) {
+      issues.push(`data.format must be one of ${DATABASE_NUMBER_FORMAT_VALUES.join(", ")}`);
+    }
+  }
+  return { status: issues.length > 0 ? "invalid" : "ok", issues, summary };
+}
+
+/**
+ * Return the repaired `data` JSON for a column, or null when it is already valid.
+ * Valid fields are kept; only missing or malformed fields get AFFiNE's defaults.
+ */
+export function repairedDatabaseColumnDataJson(type: string, data: unknown): Record<string, unknown> | null {
+  const inspection = inspectDatabaseColumnData(type, data);
+  if (inspection.status === "ok" || inspection.status === "unsupported") {
+    return null;
+  }
+
+  const repaired = databaseDataJson(data);
+  const defaults = defaultDatabaseColumnDataJson(type);
+  if (type === "select" || type === "multi-select") {
+    if (!Array.isArray(repaired.options)) repaired.options = defaults.options;
+  } else if (type === "number") {
+    if (!isValidDatabaseNumberDecimal(repaired.decimal)) repaired.decimal = defaults.decimal;
+    if (!isValidDatabaseNumberFormat(repaired.format)) repaired.format = defaults.format;
+  }
+  return repaired;
+}
+
+export type DatabaseColumnRepair = {
+  id: string;
+  name: string | null;
+  type: string;
+  status: DatabaseColumnDataInspection["status"];
+  issues: string[];
+  before: unknown;
+  after: Record<string, unknown>;
+};
+
+/**
+ * Add AFFiNE's default `data` to every column in a database block that is missing it
+ * or holds an invalid shape. Never touches cells. With apply=false only reports.
+ */
+export function repairDatabaseColumnsData(dbBlock: Y.Map<any>, apply: boolean): DatabaseColumnRepair[] {
+  const columns = dbBlock.get("prop:columns");
+  if (!(columns instanceof Y.Array)) return [];
+
+  const repairs: DatabaseColumnRepair[] = [];
+  for (let index = 0; index < columns.length; index += 1) {
+    const column = columns.get(index);
+    const isYColumn = column instanceof Y.Map;
+    if (!isYColumn && !isPlainObjectRecord(column)) continue;
+
+    const field = (key: string) => isYColumn ? column.get(key) : (column as Record<string, unknown>)[key];
+    const type = String(field("type") ?? "");
+    const data = field("data");
+    const after = repairedDatabaseColumnDataJson(type, data);
+    if (!after) continue;
+
+    const inspection = inspectDatabaseColumnData(type, data);
+    repairs.push({
+      id: String(field("id") ?? ""),
+      name: typeof field("name") === "string" ? field("name") as string : null,
+      type,
+      status: inspection.status,
+      issues: inspection.issues,
+      before: data instanceof Y.Map ? data.toJSON() : data ?? null,
+      after,
+    });
+    if (!apply) continue;
+
+    if (isYColumn) {
+      column.set("data", jsonToYValue(after));
+    } else {
+      columns.delete(index, 1);
+      columns.insert(index, [{ ...(column as Record<string, unknown>), data: after }]);
+    }
+  }
+  return repairs;
+}
 
 const MARKDOWN_IMPORT_KNOWN_LOSSES = [
   "Nested markdown lists are flattened during import.",
@@ -563,6 +801,7 @@ type AppendPlacement = {
 type AppendBlockInput = {
   workspaceId?: string;
   docId: string;
+  expectedRevision?: string;
   type: string;
   text?: string | TextDelta[];
   url?: string;
@@ -842,15 +1081,31 @@ export async function deleteDocFromWorkspace(
 
   const workspaceDoc = new Y.Doc();
   Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+  if (workspaceDoc.store.pendingStructs || workspaceDoc.store.pendingDs) {
+    throw new ToolFailure("Workspace registration snapshot contains unresolved Yjs dependencies. No deletion attempted.", "workspace_doc_ack_invalid", "Read the workspace and document before requesting deletion again.");
+  }
   const pages = workspaceDoc.getMap("meta").get("pages") as Y.Array<Y.Map<any>> | undefined;
   let metadataIndex = -1;
   pages?.forEach((page: Y.Map<any>, index: number) => {
-    if (metadataIndex < 0 && page instanceof Y.Map && page.get("id") === docId) {
+    if (page instanceof Y.Map && page.get("id") === docId) {
+      if (metadataIndex >= 0) throw new ToolFailure("Duplicate workspace page registrations. No deletion attempted.", "doc_content_state_unconfirmed", "Reconcile the duplicate registrations before requesting deletion again.");
       metadataIndex = index;
     }
   });
 
-  const contentSnapshot = await loadDoc(socket, workspaceId, docId);
+  let contentSnapshot;
+  try {
+    contentSnapshot = await loadDoc(socket, workspaceId, docId);
+  } catch (error) {
+    if (error instanceof ToolFailure && error.code === "workspace_doc_ack_invalid") {
+      throw new ToolFailure(
+        `Document ${docId} did not return content or an explicit DOC_NOT_FOUND response. No deletion was attempted.`,
+        "doc_content_state_unconfirmed",
+        "Check AFFiNE connectivity and read the document before requesting deletion again.",
+      );
+    }
+    throw error;
+  }
   const metadataExisted = metadataIndex >= 0;
   const contentExisted = typeof contentSnapshot.missing === "string";
   if (!contentExisted && contentSnapshot.notFound !== true) {
@@ -886,8 +1141,11 @@ export async function deleteDocFromWorkspace(
       await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(workspaceDelta).toString("base64"));
       metadataRemoved = true;
     } catch (error) {
+      const unknown = error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown";
       return toolError(error, {
         code: "doc_metadata_delete_failed",
+        retryable: false,
+        ...(unknown ? { recoveryGuidance: `Do not retry document deletion. Workspace registration removal was not confirmed and no content delete was attempted. Read workspace ${workspaceId} and document ${docId} to reconcile first.` } : {}),
         data: {
           kind: "doc.delete",
           status: "failed",
@@ -897,6 +1155,7 @@ export async function deleteDocFromWorkspace(
           alreadyAbsent: false,
           metadataExisted: true,
           metadataRemoved: false,
+          ...(unknown ? { metadataRemovalConfirmed: false, warnings: ["Workspace metadata removal outcome unknown; metadataRemoved=false means not confirmed, not proven retained."] } : {}),
           contentExisted,
           contentDeleted: false,
           contentDeleteAcknowledged: false,
@@ -981,6 +1240,7 @@ function workspacePageHasCanonicalTrashState(page: Y.Map<any>, inTrash: boolean)
 }
 
 export function isRetryableTrashStateError(error: unknown): boolean {
+  if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") return false;
   const message = error instanceof Error ? error.message : String(error);
   if (/\b(?:unauthenticated|unauthorized|forbidden|permission denied|access denied)\b/i.test(message)) {
     return false;
@@ -1185,11 +1445,6 @@ type DocumentToolDefaults = {
   toolSurface?: DocumentToolSurface;
 };
 
-function affineBaseUrl(endpoint: string, configuredBaseUrl?: string): string {
-  const explicitBaseUrl = configuredBaseUrl?.trim() || process.env.AFFINE_BASE_URL?.trim();
-  return (explicitBaseUrl || new URL(endpoint).origin).replace(/\/+$/, "");
-}
-
 function requireWorkspaceRootSnapshot(workspaceId: string, snapshot: { missing?: string }): string {
   if (typeof snapshot.missing !== "string") {
     throw new ToolFailure(
@@ -1292,11 +1547,7 @@ export function registerDocTools(
     return await gql.getConnectionAuth();
   }
 
-  const SELECT_COLORS = [
-    "var(--affine-tag-blue)", "var(--affine-tag-green)", "var(--affine-tag-red)",
-    "var(--affine-tag-orange)", "var(--affine-tag-purple)", "var(--affine-tag-yellow)",
-    "var(--affine-tag-teal)", "var(--affine-tag-pink)", "var(--affine-tag-gray)",
-  ];
+  const SELECT_COLORS = DATABASE_SELECT_COLORS;
 
   function makeText(content: string | TextDelta[]): Y.Text {
     const yText = new Y.Text();
@@ -2545,36 +2796,6 @@ export function registerDocTools(
     });
   }
 
-  function createDatabaseColumnDefinition(input: {
-    id: string;
-    name: string;
-    type: string;
-    width?: number;
-    options?: string[];
-  }): Y.Map<any> {
-    const column = new Y.Map<any>();
-    column.set("id", input.id);
-    column.set("name", input.name);
-    column.set("type", input.type);
-    column.set("width", input.width ?? 200);
-
-    if ((input.type === "select" || input.type === "multi-select") && input.options?.length) {
-      const data = new Y.Map<any>();
-      const options = new Y.Array<any>();
-      input.options.forEach((value, index) => {
-        const option = new Y.Map<any>();
-        option.set("id", generateId());
-        option.set("value", value);
-        option.set("color", SELECT_COLORS[index % SELECT_COLORS.length]);
-        options.push([option]);
-      });
-      data.set("options", options);
-      column.set("data", data);
-    }
-
-    return column;
-  }
-
   function addDatabaseColumnToBlock(dbBlock: Y.Map<any>, spec: DatabaseIntentColumnSpec): string {
     const columns = dbBlock.get("prop:columns");
     if (!(columns instanceof Y.Array)) {
@@ -2597,6 +2818,8 @@ export function registerDocTools(
       type: spec.type,
       width: spec.width,
       options: spec.options,
+      decimal: spec.decimal,
+      format: spec.format,
     })]);
 
     const views = dbBlock.get("prop:views");
@@ -3319,17 +3542,16 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let doc: Y.Doc | null = null;
     try {
       await joinWorkspace(socket, workspaceId);
 
-      const doc = new Y.Doc();
-      const snapshot = await loadDoc(socket, workspaceId, normalized.docId);
-      if (!snapshot.missing) {
+      doc = await loadRevisionCheckedDocument(socket, workspaceId, normalized.docId, parsed.expectedRevision);
+      if (!doc) {
         throw new Error(
           `Document ${normalized.docId} was not found in workspace ${workspaceId}.`,
         );
       }
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
 
       const prevSV = Y.encodeStateVector(doc);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
@@ -3394,6 +3616,7 @@ export function registerDocTools(
         ...(warnings.length ? { warnings } : {}),
       };
     } finally {
+      if (doc) disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   }
@@ -4873,7 +5096,7 @@ export function registerDocTools(
               && creator.createdBy.trim().length > 0;
           }
         } finally {
-          workspaceDoc.destroy();
+          disposeSnapshotDoc(workspaceDoc);
         }
       }
     } catch {
@@ -4959,6 +5182,20 @@ export function registerDocTools(
       cause: unknown;
     },
   ): Promise<void> {
+    // The transport already performed its exact, bounded readback. A missing
+    // or stale snapshot must not trigger creation replay or a new CRDT delta.
+    // Keep the generated doc ID so the caller can explicitly reconcile later.
+    if (input.cause instanceof ToolFailure && input.cause.code === "workspace_write_outcome_unknown") {
+      throw new DocumentCreationError({
+        workspaceId: input.workspaceId,
+        docId: input.docId,
+        title: input.title,
+        stage: input.stage,
+        contentPersisted: input.stage === "metadata" ? true : null,
+        metadataPersisted: null,
+        cause: input.cause,
+      });
+    }
     let lastError = input.cause;
     let state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
     if (state.contentPersisted === true && state.metadataPersisted === true) {
@@ -4977,6 +5214,12 @@ export function registerDocTools(
           input.contentUpdateBase64,
         );
       } catch (error) {
+        if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") {
+          throw new DocumentCreationError({
+            workspaceId: input.workspaceId, docId: input.docId, title: input.title,
+            stage: "content", contentPersisted: null, metadataPersisted: null, cause: error,
+          });
+        }
         lastError = error;
       }
       state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
@@ -4994,6 +5237,12 @@ export function registerDocTools(
           input.metadataUpdateBase64,
         );
       } catch (error) {
+        if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") {
+          throw new DocumentCreationError({
+            workspaceId: input.workspaceId, docId: input.docId, title: input.title,
+            stage: "metadata", contentPersisted: true, metadataPersisted: null, cause: error,
+          });
+        }
         lastError = error;
       }
       try {
@@ -5005,6 +5254,12 @@ export function registerDocTools(
           creatorTransport,
         );
       } catch (error) {
+        if (error instanceof ToolFailure && error.code === "workspace_write_outcome_unknown") {
+          throw new DocumentCreationError({
+            workspaceId: input.workspaceId, docId: input.docId, title: input.title,
+            stage: "metadata", contentPersisted: true, metadataPersisted: null, cause: error,
+          });
+        }
         lastError = error;
       }
       state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
@@ -5503,7 +5758,7 @@ export function registerDocTools(
       const pages = getWorkspacePageEntries(meta);
       const { byId } = getWorkspaceTagOptionMaps(meta);
 
-      const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
+      const baseUrl = affineLinkBaseUrl(endpoint, gql);
       const filtered = pages
         .map((page) => {
           const rank = getSearchMatchRank(page.title, q, matchMode);
@@ -5521,7 +5776,7 @@ export function registerDocTools(
             tags,
             updatedAt: updatedTimestamp > 0 ? new Date(updatedTimestamp).toISOString() : null,
             updatedTimestamp,
-            url: `${baseUrl}/workspace/${workspaceId}/${page.id}`,
+            url: affineDocUrl(baseUrl, workspaceId, page.id),
             inTrash: page.inTrash,
             rank,
           };
@@ -6076,10 +6331,28 @@ export function registerDocTools(
     getDocHandler as any
   );
 
-  const readDocHandler = async (parsed: { workspaceId?: string; docId: string; includeMarkdown?: boolean }) => {
+  const exactString = z.string().min(1).refine(value => value.trim() === value, "Expected an exact nonblank value");
+  async function compactRead<T extends object>(workspaceId: string, docId: string, project: (blocks: Y.Map<any>) => T) {
+    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+    const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    try {
+      await joinWorkspace(socket, workspaceId);
+      return await compactSnapshot(id => loadDoc(socket, workspaceId, id), workspaceId, docId, project);
+    } finally {
+      socket.disconnect();
+    }
+  }
+
+  const readDocHandler = async (parsed: Projection & { workspaceId?: string; docId: string; includeMarkdown?: boolean }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
+    }
+
+    if (parsed.blockIds !== undefined || parsed.fields !== undefined) {
+      if (parsed.includeMarkdown) throw new ToolFailure("Projection excludes whole-document Markdown.", "invalid_projection");
+      const result = await compactRead(workspaceId, parsed.docId, blocks => projectBlocks(blocks, parsed));
+      return text({ docId: parsed.docId, exists: true, ...result });
     }
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
@@ -6101,7 +6374,7 @@ export function registerDocTools(
           workspaceTags = getStringArray(workspacePage.tagsArray);
         }
         registered = isDocumentRegistered(workspaceDoc, parsed.docId);
-        workspaceDoc.destroy();
+        disposeSnapshotDoc(workspaceDoc);
       }
 
       const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
@@ -6241,6 +6514,8 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
+        blockIds: z.array(exactString).max(4096).optional().describe("Compact read in document order. [] selects none. Missing IDs set complete=false."),
+        fields: z.array(z.enum(["id", "text", "linkedDocIds", "deltas"])).max(4).optional().describe("Select compact fields. Always includes id. Defaults to text and linkedDocIds. Incompatible with includeMarkdown=true."),
         includeMarkdown: z.boolean().optional().describe("If true, includes rendered markdown in the response. Equivalent to also calling export_doc_markdown."),
       },
     },
@@ -6298,6 +6573,11 @@ export function registerDocTools(
         advancedViewMutation: false,
         intentDrivenComposition: true,
         linkedDocRows: true,
+        columnSettingsData: true,
+        numberFormats: [...DATABASE_NUMBER_FORMAT_VALUES],
+        numberDecimalRange: [DATABASE_NUMBER_DECIMAL_MIN, DATABASE_NUMBER_DECIMAL_MAX],
+        columnManagementTools: ["update_database_column", "repair_database_columns", "delete_database_column"]
+          .filter(tool => (defaults.toolSurface?.enabledTools ?? ALL_TOOLS).includes(tool as any)),
       },
       workspace: {
         organizeToolsExperimental: true,
@@ -6778,6 +7058,7 @@ export function registerDocTools(
   const appendBlockHandler = async (parsed: {
     workspaceId?: string;
     docId: string;
+    expectedRevision?: string;
     type: string;
     text?: string | TextDelta[];
     url?: string;
@@ -6903,7 +7184,7 @@ export function registerDocTools(
           .describe("Optional insertion target/position"),
       },
     },
-    appendBlockHandler as any
+    sameSnapshotRevisionHandler(appendBlockHandler as any)
   );
 
   const exportDocMarkdownHandler = async (parsed: {
@@ -7526,10 +7807,11 @@ export function registerDocTools(
   );
 
   // ─── list_workspace_tree ────────────────────────────────────────────────────
-  const listWorkspaceTreeHandler = async (parsed: { workspaceId?: string; depth?: number }) => {
+  const listWorkspaceTreeHandler = async (parsed: { workspaceId?: string; depth?: number; includeTrash?: boolean }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required.");
     const maxDepth = parsed.depth ?? 3;
+    const includeTrash = parsed.includeTrash ?? false;
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
@@ -7539,7 +7821,12 @@ export function registerDocTools(
       const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, wsSnap);
       const wsDoc = new Y.Doc();
       Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
-      const pages = getWorkspacePageEntries(wsDoc.getMap("meta"));
+      const allPages = getWorkspacePageEntries(wsDoc.getMap("meta"));
+      // Trashed docs are noise in a hierarchy and often cluster at the top of
+      // the output; leave them out unless asked. A doc whose only parent was
+      // trashed becomes a root. Links pointing at trashed docs drop out via
+      // the titleById membership check below.
+      const pages = includeTrash ? allPages : allPages.filter(p => !p.inTrash);
       const titleById = new Map(pages.map(p => [p.id, p.title ?? "Untitled"]));
       const trashById = new Map(pages.map(p => [p.id, p.inTrash]));
       const childrenOf = new Map<string, string[]>();
@@ -7559,23 +7846,66 @@ export function registerDocTools(
         }
         if (kids.length) childrenOf.set(page.id, kids);
       }
-      const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
-      const roots = pages.filter(p => !allChildren.has(p.id)).map(p => p.id);
-      const buildNode = (id: string, depth: number): any => ({
-        docId: id, title: titleById.get(id) ?? "Untitled",
-        url: `${baseUrl}/workspace/${workspaceId}/${id}`,
-        inTrash: trashById.get(id) ?? false,
-        children: depth < maxDepth ? (childrenOf.get(id) ?? []).map(cid => buildNode(cid, depth + 1)) : [],
+      const baseUrl = affineLinkBaseUrl(endpoint, gql);
+      // In a workspace where every doc is linked from some other doc (link
+      // cycles), no doc is parentless; fall back to every page as a root so
+      // the tree is not silently empty.
+      const parentless = pages.filter(p => !allChildren.has(p.id)).map(p => p.id);
+      const roots = parentless.length > 0 ? parentless : pages.map(p => p.id);
+      // "Children" are doc links, so the graph is a dense DAG with cycles:
+      // docs link themselves, each other, and hub docs are reachable through
+      // many paths. Unguarded recursion multiplied every cycle and every
+      // shared subtree per depth level (one workspace produced 17k nodes from
+      // 3.4k docs at depth 3 and segfaulted the server at depth 4), so build a
+      // spanning tree instead: each doc's children are expanded exactly once,
+      // at its first visit; later occurrences return a leaf marked seen. A
+      // hard node cap bounds the output even on adversarial link graphs.
+      const expanded = new Set<string>();
+      let nodeCount = 0;
+      let truncated = false;
+      const buildNode = (id: string, depth: number): any => {
+        nodeCount += 1;
+        const node: any = {
+          docId: id, title: titleById.get(id) ?? "Untitled",
+          inTrash: trashById.get(id) ?? false,
+          children: [] as any[],
+        };
+        if (expanded.has(id)) {
+          node.seen = true; // children already listed at this doc's first occurrence
+          return node;
+        }
+        expanded.add(id);
+        if (depth < maxDepth) {
+          for (const cid of childrenOf.get(id) ?? []) {
+            if (cid === id) continue;
+            if (nodeCount >= MAX_TREE_NODES) { truncated = true; break; }
+            node.children.push(buildNode(cid, depth + 1));
+          }
+        }
+        return node;
+      };
+      const tree = roots.map(id => (nodeCount >= MAX_TREE_NODES ? (truncated = true, null) : buildNode(id, 0))).filter(Boolean);
+      // Per-node URLs were ~40% of the payload on real workspaces; one
+      // template replaces them (substitute {docId}).
+      const urlTemplate = `${affineWorkspaceUrl(baseUrl, workspaceId)}/{docId}`;
+      return text({
+        workspaceId,
+        totalDocs: pages.length,
+        trashedExcluded: includeTrash ? 0 : allPages.length - pages.length,
+        rootCount: roots.length,
+        truncated,
+        urlTemplate,
+        tree,
       });
-      return text({ workspaceId, totalDocs: pages.length, rootCount: roots.length, tree: roots.map(id => buildNode(id, 0)) });
     } finally { socket.disconnect(); }
   };
   server.registerTool("list_workspace_tree", {
     title: "List Workspace Tree",
-    description: "Returns the full document hierarchy as a tree (roots → children → grandchildren). Use depth to limit nesting (default: 3). Note: loads all docs — may be slow on large workspaces. Each node includes an inTrash flag.",
+    description: "Returns the document hierarchy as a spanning tree (roots → children → grandchildren). Each doc's children are listed once, at its first occurrence; later occurrences are leaf references marked seen: true. Use depth to limit nesting (default: 3). Trashed docs are excluded unless includeTrash: true (trashedExcluded reports how many). truncated: true means the node cap was hit. Nodes carry no url: substitute a node's docId into the top-level urlTemplate. Note: loads all docs — may be slow on large workspaces.",
     inputSchema: {
       workspaceId: z.string().optional(),
       depth: BoundedTreeDepth.optional().describe("Max nesting depth to return (default: 3, maximum: 20)."),
+      includeTrash: z.boolean().optional().describe("Include trashed docs in the tree (default: false)."),
     },
   }, listWorkspaceTreeHandler as any);
 
@@ -7605,13 +7935,13 @@ export function registerDocTools(
           allChildren.add(pageId);
         }
       }
-      const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
+      const baseUrl = affineLinkBaseUrl(endpoint, gql);
       const orphans = pages
         .filter(p => !allChildren.has(p.id))
         .map(p => ({
           docId: p.id,
           title: titleById.get(p.id) ?? "Untitled",
-          url: `${baseUrl}/workspace/${workspaceId}/${p.id}`,
+          url: affineDocUrl(baseUrl, workspaceId, p.id),
           inTrash: p.inTrash,
         }));
       return text({ count: orphans.length, orphans });
@@ -7655,7 +7985,7 @@ export function registerDocTools(
         if (seen.has(pageId)) continue;
         seen.add(pageId);
         children.push({ docId: pageId, title: titleById.get(pageId) ?? null,
-          url: `${affineBaseUrl(endpoint, gql.baseUrl)}/workspace/${workspaceId}/${pageId}`,
+          url: affineDocUrl(affineLinkBaseUrl(endpoint, gql), workspaceId, pageId),
           inTrash: trashById.get(pageId) ?? false });
       }
       return text({ docId: parsed.docId, count: children.length, children });
@@ -7951,6 +8281,10 @@ export function registerDocTools(
         const cloned = cloneNativeTemplateValue(rawBlock, cloneContext, `blocks.${String(sourceBlockId)}`) as Y.Map<any>;
         cloned.set("sys:id", nextBlockId);
         targetBlocks.set(nextBlockId, cloned);
+        // Templates authored by older tools may carry columns without settings; AFFiNE's UI needs them.
+        if (cloned.get("sys:flavour") === "affine:database") {
+          repairDatabaseColumnsData(cloned, true);
+        }
       }
 
       const pageId = findBlockIdByFlavour(targetBlocks, "affine:page");
@@ -8631,62 +8965,62 @@ export function registerDocTools(
     workspaceId: string,
     docId: string,
     databaseBlockId: string,
+    expectedRevision?: string,
   ): Promise<DatabaseDocContext> {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    await joinWorkspace(socket, workspaceId);
+    let doc: Y.Doc | null = null;
+    try {
+      await joinWorkspace(socket, workspaceId);
+      doc = await loadRevisionCheckedDocument(socket, workspaceId, docId, expectedRevision);
+      if (!doc) throw new Error("Document not found");
 
-    const doc = new Y.Doc();
-    const snapshot = await loadDoc(socket, workspaceId, docId);
-    if (!snapshot.missing) {
-      socket.disconnect();
-      throw new Error("Document not found");
-    }
-    Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      const prevSV = Y.encodeStateVector(doc);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      const dbBlock = findBlockById(blocks, databaseBlockId);
+      if (!dbBlock) {
+        throw new Error(`Database block '${databaseBlockId}' not found`);
+      }
+      const dbFlavour = dbBlock.get("sys:flavour");
+      if (dbFlavour !== "affine:database") {
+        throw new Error(`Block '${databaseBlockId}' is not a database (flavour: ${dbFlavour})`);
+      }
 
-    const prevSV = Y.encodeStateVector(doc);
-    const blocks = doc.getMap("blocks") as Y.Map<any>;
-    const dbBlock = findBlockById(blocks, databaseBlockId);
-    if (!dbBlock) {
-      socket.disconnect();
-      throw new Error(`Database block '${databaseBlockId}' not found`);
-    }
-    const dbFlavour = dbBlock.get("sys:flavour");
-    if (dbFlavour !== "affine:database") {
-      socket.disconnect();
-      throw new Error(`Block '${databaseBlockId}' is not a database (flavour: ${dbFlavour})`);
-    }
+      const cellsMap = dbBlock.get("prop:cells") as Y.Map<any>;
+      if (!(cellsMap instanceof Y.Map)) {
+        throw new Error("Database block has no cells map");
+      }
 
-    const cellsMap = dbBlock.get("prop:cells") as Y.Map<any>;
-    if (!(cellsMap instanceof Y.Map)) {
+      const lookup = buildDatabaseColumnLookup(readColumnDefs(dbBlock));
+      return {
+        socket,
+        doc,
+        prevSV,
+        blocks,
+        dbBlock,
+        cellsMap,
+        ...lookup,
+      };
+    } catch (error) {
+      if (doc) disposeSnapshotDoc(doc);
       socket.disconnect();
-      throw new Error("Database block has no cells map");
+      throw error;
     }
-
-    const lookup = buildDatabaseColumnLookup(readColumnDefs(dbBlock));
-    return {
-      socket,
-      doc,
-      prevSV,
-      blocks,
-      dbBlock,
-      cellsMap,
-      ...lookup,
-    };
   }
 
   // ADD DATABASE ROW
   const addDatabaseRowHandler = async (parsed: {
     workspaceId?: string;
     docId: string;
+    expectedRevision?: string;
     databaseBlockId: string;
     cells: Record<string, unknown>;
     linkedDocId?: string;
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId, parsed.expectedRevision);
     try {
       const creatorId = await fetchCurrentUserId(gql);
       const rowBlockId = addDatabaseRowToBlock({
@@ -8711,6 +9045,7 @@ export function registerDocTools(
         linkedDocId: parsed.linkedDocId || null,
       });
     } finally {
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -8727,7 +9062,7 @@ export function registerDocTools(
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
     },
-    addDatabaseRowHandler as any
+    sameSnapshotRevisionHandler(addDatabaseRowHandler as any)
   );
 
   const deleteDatabaseRowHandler = async (parsed: {
@@ -8785,11 +9120,19 @@ export function registerDocTools(
     workspaceId?: string;
     docId: string;
     databaseBlockId: string;
+    exactLookup?: ExactLookup;
     rowBlockIds?: string[];
     columns?: string[];
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
+    const lookup = parsed.exactLookup;
+    if (lookup !== undefined) {
+      if (parsed.rowBlockIds !== undefined || parsed.columns !== undefined || parsed.workspaceId === "") {
+        throw new ToolFailure("Exact lookup requires an unfiltered database scope.", "invalid_exact_lookup");
+      }
+      return text(await compactRead(workspaceId, parsed.docId, blocks => exactRows(blocks, parsed.databaseBlockId, lookup)));
+    }
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
       const requestedRows = parsed.rowBlockIds?.length
@@ -8863,6 +9206,10 @@ export function registerDocTools(
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
+        exactLookup: z.object({
+          keyColumnId: exactString,
+          keys: z.array(exactString).min(1).max(4096),
+        }).strict().optional().describe("Exact rich-text column ID and literal keys. No row/column filters. All matching rows in database order. Only complete=true establishes a scoped snapshot miss."),
         rowBlockIds: z.array(z.string().min(1)).optional().describe("Optional row block ID filter. Omit to return all rows."),
         columns: z.array(z.string().min(1)).optional().describe("Optional column name or ID filter."),
       },
@@ -8879,12 +9226,21 @@ export function registerDocTools(
     if (!workspaceId) throw new Error("workspaceId is required");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
-      const columns = ctx.columnDefs.map(col => ({
-        id: col.id,
-        name: col.name || null,
-        type: col.type,
-        options: col.options,
-      }));
+      const columns = ctx.columnDefs.map(col => {
+        const data = col.raw instanceof Y.Map ? col.raw.get("data") : col.raw?.data;
+        const inspection = inspectDatabaseColumnData(col.type, data);
+        return {
+          id: col.id,
+          name: col.name || null,
+          type: col.type,
+          options: col.options,
+          data: data instanceof Y.Map ? data.toJSON() : data ?? null,
+          dataSummary: inspection.summary,
+          dataStatus: inspection.status,
+          dataIssues: inspection.issues,
+          needsRepair: inspection.status === "missing" || inspection.status === "invalid",
+        };
+      });
 
       return text({
         databaseBlockId: parsed.databaseBlockId,
@@ -8903,7 +9259,7 @@ export function registerDocTools(
     "read_database_columns",
     {
       title: "Read Database Columns",
-      description: "Read schema metadata for an AFFiNE database block, including columns, select options, and view column mappings. Useful for empty databases before any rows exist.",
+      description: "Read schema metadata for an AFFiNE database block, including columns, select options, each column's settings `data` (with a dataStatus of ok/missing/invalid and needsRepair flag), and view column mappings. Useful for empty databases before any rows exist.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
@@ -8916,6 +9272,7 @@ export function registerDocTools(
   const updateDatabaseRowHandler = async (parsed: {
     workspaceId?: string;
     docId: string;
+    expectedRevision?: string;
     databaseBlockId: string;
     rowBlockId: string;
     cells: Record<string, unknown>;
@@ -8924,7 +9281,7 @@ export function registerDocTools(
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId, parsed.expectedRevision);
     try {
       const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, parsed.databaseBlockId, parsed.rowBlockId);
       const rowCells = ensureDatabaseRowCells(ctx.cellsMap, parsed.rowBlockId);
@@ -8961,6 +9318,7 @@ export function registerDocTools(
         cellCount: Object.keys(parsed.cells).length,
       });
     } finally {
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -8979,7 +9337,7 @@ export function registerDocTools(
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
     },
-    updateDatabaseRowHandler as any
+    sameSnapshotRevisionHandler(updateDatabaseRowHandler as any)
   );
 
   const composeDatabaseFromIntentCore = async (parsed: {
@@ -9124,9 +9482,15 @@ export function registerDocTools(
     type: string;
     options?: string[];
     width?: number;
+    decimal?: number;
+    format?: DatabaseNumberFormat;
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
+    const columnType = parsed.type || "rich-text";
+    if ((parsed.decimal !== undefined || parsed.format !== undefined) && columnType !== "number") {
+      throw new Error("decimal and format only apply to number columns");
+    }
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
@@ -9161,28 +9525,15 @@ export function registerDocTools(
       }
 
       const columnId = generateId();
-      const column = new Y.Map<any>();
-      column.set("id", columnId);
-      column.set("name", parsed.name);
-      column.set("type", parsed.type || "rich-text");
-      column.set("width", parsed.width || 200);
-
-      // For select/multi-select, create options
-      if ((parsed.type === "select" || parsed.type === "multi-select") && parsed.options?.length) {
-        const data = new Y.Map<any>();
-        const opts = new Y.Array<any>();
-        for (let i = 0; i < parsed.options.length; i++) {
-          const optMap = new Y.Map<any>();
-          optMap.set("id", generateId());
-          optMap.set("value", parsed.options[i]);
-          optMap.set("color", SELECT_COLORS[i % SELECT_COLORS.length]);
-          opts.push([optMap]);
-        }
-        data.set("options", opts);
-        column.set("data", data);
-      }
-
-      columns.push([column]);
+      columns.push([createDatabaseColumnDefinition({
+        id: columnId,
+        name: parsed.name,
+        type: columnType,
+        width: parsed.width || 200,
+        options: parsed.type === "select" || parsed.type === "multi-select" ? parsed.options : undefined,
+        decimal: parsed.decimal,
+        format: parsed.format,
+      })]);
 
       // Also add the column to all existing views so it's visible
       const views = dbBlock.get("prop:views");
@@ -9254,7 +9605,7 @@ export function registerDocTools(
         added: true,
         columnId,
         name: parsed.name,
-        type: parsed.type || "rich-text",
+        type: columnType,
       });
     } finally {
       socket.disconnect();
@@ -9273,9 +9624,270 @@ export function registerDocTools(
         type: z.enum(DATABASE_COLUMN_TYPE_VALUES).default("rich-text").describe("Column type"),
         options: z.array(z.string()).optional().describe("Predefined options for select/multi-select columns"),
         width: z.number().optional().describe("Column width in pixels (default 200)"),
+        decimal: z.number().int().min(DATABASE_NUMBER_DECIMAL_MIN).max(DATABASE_NUMBER_DECIMAL_MAX).optional().describe("Number columns only: decimal places shown (0-8, default 0, AFFiNE's default)"),
+        format: DatabaseNumberFormat.optional().describe("Number columns only: display format (default 'number', AFFiNE's default)"),
       },
     },
     addDatabaseColumnHandler as any
+  );
+
+  /** Find a database column by name or ID, or throw with the available column names. */
+  function requireDatabaseColumn(key: string, lookup: DatabaseColumnLookup): DatabaseColumnDef {
+    const col = findDatabaseColumn(key, lookup);
+    if (!col) {
+      throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(lookup)}`);
+    }
+    if (!(col.raw instanceof Y.Map)) {
+      throw new Error(`Column '${col.name || col.id}' has an unsupported storage shape`);
+    }
+    return col;
+  }
+
+  /** Apply `mutate` to every view's column entry for `columnId`, preserving Yjs or plain storage. */
+  function updateDatabaseViewColumns(
+    dbBlock: Y.Map<any>,
+    columnId: string,
+    mutate: (entry: Record<string, unknown>) => Record<string, unknown> | null,
+  ): void {
+    const views = dbBlock.get("prop:views");
+    if (!(views instanceof Y.Array)) return;
+    for (let viewIndex = 0; viewIndex < views.length; viewIndex += 1) {
+      const view = views.get(viewIndex);
+      const viewColumns = databaseRecordValue(view, "columns");
+      if (view instanceof Y.Map && viewColumns instanceof Y.Array) {
+        for (let index = viewColumns.length - 1; index >= 0; index -= 1) {
+          const entry = viewColumns.get(index);
+          const entryJson = entry instanceof Y.Map ? entry.toJSON() : entry;
+          if (entryJson?.id !== columnId) continue;
+          const next = mutate({ ...entryJson });
+          if (next === null) {
+            viewColumns.delete(index, 1);
+          } else if (entry instanceof Y.Map) {
+            for (const [key, value] of Object.entries(next)) {
+              if (entry.get(key) !== value) entry.set(key, value);
+            }
+          } else {
+            viewColumns.delete(index, 1);
+            viewColumns.insert(index, [next]);
+          }
+        }
+        continue;
+      }
+
+      const plainColumns = databaseArrayValues(viewColumns).map(entry =>
+        entry instanceof Y.Map ? entry.toJSON() : entry
+      );
+      if (!plainColumns.some((entry: any) => entry?.id === columnId)) continue;
+      const nextColumns = plainColumns
+        .map((entry: any) => entry?.id === columnId ? mutate({ ...entry }) : entry)
+        .filter(entry => entry !== null);
+      if (view instanceof Y.Map) {
+        view.set("columns", nextColumns);
+      } else if (view && typeof view === "object") {
+        views.delete(viewIndex, 1);
+        views.insert(viewIndex, [{ ...(view as Record<string, unknown>), columns: nextColumns }]);
+      }
+    }
+  }
+
+  // UPDATE DATABASE COLUMN
+  const updateDatabaseColumnHandler = async (parsed: {
+    workspaceId?: string;
+    docId: string;
+    databaseBlockId: string;
+    column: string;
+    name?: string;
+    type?: string;
+    decimal?: number;
+    format?: DatabaseNumberFormat;
+    width?: number;
+  }) => {
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
+    if (!workspaceId) throw new Error("workspaceId is required");
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    try {
+      const col = requireDatabaseColumn(parsed.column, ctx);
+      const rawCol = col.raw as Y.Map<any>;
+      if (parsed.type !== undefined && parsed.type !== col.type) {
+        throw new Error(`update_database_column cannot change a column's type (column '${col.name || col.id}' is '${col.type}')`);
+      }
+      if (parsed.name === undefined && parsed.decimal === undefined && parsed.format === undefined && parsed.width === undefined) {
+        throw new Error("Provide at least one of name, decimal, format, or width");
+      }
+      if ((parsed.decimal !== undefined || parsed.format !== undefined) && col.type !== "number") {
+        throw new Error(`decimal and format only apply to number columns (column '${col.name || col.id}' is '${col.type}')`);
+      }
+
+      const changes: string[] = [];
+      if (parsed.name !== undefined) {
+        const nextName = parsed.name.trim();
+        if (!nextName) throw new Error("name must not be empty");
+        if (ctx.columnDefs.some(other => other.id !== col.id && other.name === nextName)) {
+          throw new Error(`Column '${nextName}' already exists`);
+        }
+        rawCol.set("name", nextName);
+        changes.push("name");
+      }
+
+      if (parsed.decimal !== undefined || parsed.format !== undefined) {
+        const current = rawCol.get("data");
+        const next = repairedDatabaseColumnDataJson(col.type, current) ?? databaseDataJson(current);
+        if (parsed.decimal !== undefined) next.decimal = parsed.decimal;
+        if (parsed.format !== undefined) next.format = parsed.format;
+        if (current instanceof Y.Map) {
+          current.set("decimal", next.decimal);
+          current.set("format", next.format);
+        } else {
+          rawCol.set("data", jsonToYValue(next));
+        }
+        if (parsed.decimal !== undefined) changes.push("decimal");
+        if (parsed.format !== undefined) changes.push("format");
+      }
+
+      if (parsed.width !== undefined) {
+        rawCol.set("width", parsed.width);
+        updateDatabaseViewColumns(ctx.dbBlock, col.id, entry => ({ ...entry, width: parsed.width }));
+        changes.push("width");
+      }
+
+      const delta = Y.encodeStateAsUpdate(ctx.doc, ctx.prevSV);
+      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+
+      const data = rawCol.get("data");
+      return text({
+        updated: true,
+        columnId: col.id,
+        name: String(rawCol.get("name") ?? ""),
+        type: col.type,
+        changes,
+        data: data instanceof Y.Map ? data.toJSON() : data ?? null,
+      });
+    } finally {
+      ctx.socket.disconnect();
+    }
+  };
+  server.registerTool(
+    "update_database_column",
+    {
+      title: "Update Database Column",
+      description: "Rename an AFFiNE database column, change a number column's decimal places or display format, or set its width. Column type changes are rejected. Cell values are not touched.",
+      inputSchema: {
+        workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
+        docId: DocId.describe("Document ID containing the database"),
+        databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
+        column: z.string().min(1).describe("Column name or column ID to update"),
+        name: z.string().min(1).optional().describe("New column display name"),
+        type: z.enum(DATABASE_COLUMN_TYPE_VALUES).optional().describe("Optional guard: must equal the current type. Type changes are rejected."),
+        decimal: z.number().int().min(DATABASE_NUMBER_DECIMAL_MIN).max(DATABASE_NUMBER_DECIMAL_MAX).optional().describe("Number columns only: decimal places shown (0-8)"),
+        format: DatabaseNumberFormat.optional().describe("Number columns only: display format"),
+        width: z.number().int().min(TABLE_COLUMN_MIN_WIDTH).max(TABLE_COLUMN_MAX_WIDTH).optional().describe("Column width in pixels, applied to the column and every view"),
+      },
+    },
+    updateDatabaseColumnHandler as any
+  );
+
+  // REPAIR DATABASE COLUMNS
+  const repairDatabaseColumnsHandler = async (parsed: {
+    workspaceId?: string;
+    docId: string;
+    databaseBlockId: string;
+    dryRun?: boolean;
+  }) => {
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
+    if (!workspaceId) throw new Error("workspaceId is required");
+    const dryRun = parsed.dryRun === true;
+
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    try {
+      const repairs = repairDatabaseColumnsData(ctx.dbBlock, !dryRun);
+      if (!dryRun && repairs.length > 0) {
+        const delta = Y.encodeStateAsUpdate(ctx.doc, ctx.prevSV);
+        await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+      }
+
+      return text({
+        databaseBlockId: parsed.databaseBlockId,
+        dryRun,
+        repairedCount: dryRun ? 0 : repairs.length,
+        columnCount: ctx.columnDefs.length,
+        columns: repairs,
+      });
+    } finally {
+      ctx.socket.disconnect();
+    }
+  };
+  server.registerTool(
+    "repair_database_columns",
+    {
+      title: "Repair Database Columns",
+      description: "Add AFFiNE's default settings `data` to database columns that are missing it or hold an invalid shape (e.g. number columns without decimal/format, which render blank and break the column header menu). Never touches cell values. Use dryRun to report changes without writing.",
+      inputSchema: {
+        workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
+        docId: DocId.describe("Document ID containing the database"),
+        databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
+        dryRun: z.boolean().optional().describe("If true, report what would change without writing (default false)"),
+      },
+    },
+    repairDatabaseColumnsHandler as any
+  );
+
+  // DELETE DATABASE COLUMN
+  const deleteDatabaseColumnHandler = async (parsed: {
+    workspaceId?: string;
+    docId: string;
+    databaseBlockId: string;
+    column: string;
+  }) => {
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
+    if (!workspaceId) throw new Error("workspaceId is required");
+
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    try {
+      const col = requireDatabaseColumn(parsed.column, ctx);
+      // AFFiNE treats the title property as fixed and never deletes it.
+      if (col.type === "title") {
+        throw new Error("The title column cannot be deleted");
+      }
+      const groupingViews = databaseArrayValues(ctx.dbBlock.get("prop:views"))
+        .filter(view => databaseRecordValue(databaseRecordValue(view, "groupBy"), "columnId") === col.id)
+        .map(view => String(databaseRecordValue(view, "name") ?? databaseRecordValue(view, "id")));
+      if (groupingViews.length > 0) {
+        throw new Error(`Column '${col.name || col.id}' groups view(s): ${groupingViews.join(", ")}. Change their grouping first.`);
+      }
+
+      const columns = ctx.dbBlock.get("prop:columns") as Y.Array<any>;
+      const index = columns.toArray().indexOf(col.raw);
+      if (index < 0) throw new Error(`Column '${col.name || col.id}' not found in columns array`);
+      columns.delete(index, 1);
+      // Mirrors AFFiNE's propertyDelete: cells are left in place; view entries are pruned.
+      updateDatabaseViewColumns(ctx.dbBlock, col.id, () => null);
+
+      const delta = Y.encodeStateAsUpdate(ctx.doc, ctx.prevSV);
+      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+
+      return text({
+        deleted: true,
+        columnId: col.id,
+        name: col.name || null,
+        databaseBlockId: parsed.databaseBlockId,
+      });
+    } finally {
+      ctx.socket.disconnect();
+    }
+  };
+  server.registerTool(
+    "delete_database_column",
+    {
+      title: "Delete Database Column",
+      description: "Delete a column from an AFFiNE database block, as AFFiNE's own column delete does: the column definition and its view entries are removed; stored cell values are left in place. The title column and columns used for view grouping cannot be deleted.",
+      inputSchema: {
+        workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
+        docId: DocId.describe("Document ID containing the database"),
+        databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
+        column: z.string().min(1).describe("Column name or column ID to delete"),
+      },
+    },
+    deleteDatabaseColumnHandler as any
   );
 
   type SurfaceElementType = "shape" | "connector" | "text" | "group";

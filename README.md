@@ -97,6 +97,11 @@ docker run -d \
   ghcr.io/dawncr0w/affine-mcp-server:3.10.1
 ```
 
+If the server reaches AFFiNE over a private address (for example a Kubernetes
+Service), set `AFFINE_PUBLIC_URL` to the address people open in a browser, such as
+`https://affine.example.com`. Tool responses then use that address in `url` fields,
+and API traffic still uses `AFFINE_BASE_URL`.
+
 Then point your client at:
 
 ```json
@@ -233,6 +238,16 @@ instead of starting another full server process.
 
 Node.js 20.18.1 is the minimum supported runtime. CI validates the Node.js 20, 22, 24, and 26 release lines.
 
+This release's self-hosted AFFiNE qualification target is **0.27.4**. The
+Docker-backed release integration suite defaults to the immutable official
+0.27.4 image manifest for both the application and migration service. The
+floating `stable` image has moved to 0.27.5, whose server rejects the legacy
+WebSocket `space:join` protocol and requires batch subscriptions and explicit
+create/update intent. **0.27.5 compatibility is not yet supported or qualified.**
+The integration runner retains an explicit `AFFINE_REVISION` override for future
+compatibility tests. Pinning the disposable test image does not alter any
+production deployment or remove any integration scenario.
+
 | Target | Transport | Recommended auth | Recommended path |
 | --- | --- | --- | --- |
 | Claude Code | stdio | Saved config | [docs/client-setup.md#claude-code](docs/client-setup.md#claude-code) |
@@ -285,6 +300,31 @@ Use `AFFINE_TOOL_PROFILE=read_only`, `core`, or `authoring` when a deployment sh
 Full-note replacement with `replace_doc_with_markdown` is destructive and requires `full` without disabling the `destructive` group. `core` and `authoring` retain incremental editing through `append_markdown` and `update_block`.
 
 For the grouped catalog, notes, and operational caveats, see [docs/tool-reference.md](docs/tool-reference.md).
+
+### Compact reads and mutation recovery
+
+Full document and database reads remain the default. For targeted reads, opt in
+with `read_doc` block IDs and/or fields, or `read_database_cells` exact lookup
+using a rich-text column ID and literal keys. Compact results include the full
+content revision and an explicit completeness result; errors and incomplete
+projections are not evidence of absence. Exact lookup returns every matching row
+in database order, including repeated keys, with the row ID and linked document
+ID (or `null`). It fails closed if the snapshot or link relationship is ambiguous.
+See [document and database reads](docs/tool-reference.md) for the request and
+response contracts.
+
+Revision-checked `append_block`, `add_database_row`, and `update_database_row`
+validate the exact snapshot they edit on a single joined socket. If a mutation
+acknowledgement is lost, the server attempts one exact content readback; an
+unconfirmed outcome is not a retry instruction. Inspect the target before
+resubmitting to avoid duplicates. Independent AFFiNE clients remain outside the
+MCP server's workspace write lock.
+
+Compact results can reduce returned payload size substantially, but checking the
+same snapshot twice adds network round trips. In a disposable 256-row native
+fixture, six alternating reads reduced structured response bytes from 81,216 to
+789 while median latency increased from 78.5 to 121.4 ms. This is an optional
+payload optimization, not a promise of lower latency on every network.
 
 ## Documentation Map
 

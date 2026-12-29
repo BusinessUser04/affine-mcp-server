@@ -108,7 +108,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
       const event = data[0];
       const payload = data[1] || {};
       if (event === "space:join") {
-        socket.send(`43${ackId}[]`);
+        socket.send(`43${ackId}${JSON.stringify([{ data: { success: true, clientId: "fixture" } }])}`);
         return;
       }
       if (event === "space:push-doc-update") {
@@ -125,7 +125,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
           } finally { doc.destroy(); }
         }
         const ack = pushMode === "success"
-          ? { data: { timestamp: 2 } }
+          ? { data: { accepted: true, timestamp: 2 } }
           : { error: { name: "SYNC_FAILED", message: "journal write acknowledgement failed" } };
         socket.send(`43${ackId}${JSON.stringify([ack])}`);
         return;
@@ -135,8 +135,8 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
       const snapshot = payload.docId === workspaceId
         ? currentRootSnapshot
         : documentSnapshots.get(payload.docId);
-      const loaded = snapshot === undefined ? {} : { missing: snapshot };
-      socket.send(`43${ackId}${JSON.stringify([{ data: loaded }])}`);
+      const loaded = snapshot === undefined ? { error: { name: "DOC_NOT_FOUND", message: "Document not found" } } : { data: { missing: snapshot } };
+      socket.send(`43${ackId}${JSON.stringify([loaded])}`);
     });
   });
 

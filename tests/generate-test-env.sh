@@ -36,7 +36,9 @@ export AFFINE_ADMIN_PASSWORD="${AFFINE_ADMIN_PASSWORD:-$(rand_password)}"
 export DB_USERNAME="${DB_USERNAME:-affine}"
 export DB_PASSWORD="${DB_PASSWORD:-$(rand_password)}"
 export DB_DATABASE="${DB_DATABASE:-affine}"
-export AFFINE_REVISION="${AFFINE_REVISION:-stable}"
+# Pin the supported release fixture, not the moving stable image. An explicit
+# AFFINE_REVISION override remains available for compatibility qualification.
+export AFFINE_REVISION="${AFFINE_REVISION:-0.27.4@sha256:b649f5ce2384ffdf13c23bccf81d759e15973d59d0b0058af65d895a84373099}"
 export PORT="${PORT:-3010}"
 
 if [[ -z "${AFFINE_TEST_ENV_FILE:-}" ]]; then

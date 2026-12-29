@@ -2,12 +2,21 @@ import { z, type ZodRawShape } from "zod";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
-import { documentRevision, isDocumentRegistered } from "./util/documentRevision.js";
+import { documentRevision, isDocumentRegistered, StaleDocumentRevisionError } from "./util/documentRevision.js";
 import { toolError } from "./util/mcp.js";
 import { writeCoordinator, WriteCoordinatorError } from "./util/writeCoordinator.js";
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 
 type Handler = (args: Record<string, any>, extra: any) => Promise<any>;
+
+// Only exact opted-in handler identities skip the separate preliminary socket.
+// Other registrations (even with the same tool name) retain the old check.
+const sameSnapshotRevisionHandlers = new WeakSet<Handler>();
+export function sameSnapshotRevisionHandler<T extends Handler>(handler: T): T {
+  sameSnapshotRevisionHandlers.add(handler);
+  return handler;
+}
 
 // Workspace metadata, properties, and GraphQL mutations need their own revision
 // contract; a page-content token must not imply protection for those resources.
@@ -35,8 +44,8 @@ async function currentDocumentRevision(gql: GraphQLClient, workspaceId: string, 
     Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
     return documentRevision(doc, isDocumentRegistered(workspaceDoc, docId));
   } finally {
-    doc.destroy();
-    workspaceDoc.destroy();
+    disposeSnapshotDoc(doc);
+    disposeSnapshotDoc(workspaceDoc);
     socket.disconnect();
   }
 }
@@ -73,18 +82,23 @@ export function coordinateTool(
         return await writeCoordinator.run(scope, async () => {
           if (supportsRevision && args.expectedRevision !== undefined) {
             if (!workspaceId) return toolError("workspaceId is required", { code: "invalid_arguments" });
-            const currentRevision = await currentDocumentRevision(context.gql, workspaceId, args.docId);
-            if (currentRevision !== args.expectedRevision) {
-              return toolError("Document content changed. Read it again and reconcile your edit before retrying.", {
-                code: "STALE_DOCUMENT_REVISION",
-                retryable: false,
-                details: { workspaceId, docId: args.docId, expectedRevision: args.expectedRevision, currentRevision },
-              });
+            if (!sameSnapshotRevisionHandlers.has(handler)) {
+              const currentRevision = await currentDocumentRevision(context.gql, workspaceId, args.docId);
+              if (currentRevision !== args.expectedRevision) {
+                return toolError("Document content changed. Read it again and reconcile your edit before retrying.", {
+                  code: "STALE_DOCUMENT_REVISION",
+                  retryable: false,
+                  details: { workspaceId, docId: args.docId, expectedRevision: args.expectedRevision, currentRevision },
+                });
+              }
             }
           }
           return handler(args, extra);
         }, extra?.signal);
       } catch (error) {
+        if (error instanceof StaleDocumentRevisionError) {
+          return toolError(error, { code: "STALE_DOCUMENT_REVISION", retryable: false, details: error.details });
+        }
         if (error instanceof WriteCoordinatorError) {
           return toolError(error, { code: error.code, retryable: error.retryable });
         }

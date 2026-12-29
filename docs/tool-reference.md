@@ -201,6 +201,14 @@ For inline-rich-text blocks, `append_block.text`, `update_block.text`, and `upda
 ]
 ```
 
+To opt in to a compact document projection, supply `blockIds` (exact IDs, up to
+4,096) and/or `fields` (`id`, `text`, `linkedDocIds`, `deltas`). `id` is always
+included; the default compact fields are `text` and `linkedDocIds`. An empty ID
+list selects no blocks; missing requested IDs are listed in `missingBlockIds`
+and set `complete: false`. Results follow document order, return the selected
+`blockCount`, and retain the revision of the full document, not just the
+projection. Full-document Markdown is incompatible with projection mode.
+
 `read_doc` block rows and block snapshots returned by editing tools include both flattened `text` and formatting-preserving `deltas`; table rows additionally include the full `tableData` matrix and `tableCellDeltas`. Markdown export still reports and drops inline attributes it cannot represent; use `deltas` for lossless block-level read/modify/write flows.
 
 Inline page references use `{ "insert": " ", "attributes": { "reference": { "type": "LinkedPage", "pageId": "<docId>" } } }`: one ASCII space per reference, with its label resolved by AFFiNE. Block, table-cell, and database rich-text writes reject visible reference labels and missing page IDs before saving. Exact legacy zero-width-space reference markers are normalized to native spaces when written; existing stored documents remain readable.
@@ -251,12 +259,29 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 | Tool | Purpose | Notes |
 | --- | --- | --- |
 | `compose_database_from_intent` | Create or enrich a database block from a high-level schema intent | Useful for project boards and structured tables |
-| `add_database_column` | Add a column to a database block | Supports `title`, `rich-text`, `select`, `multi-select`, `number`, `checkbox`, `link`, and `date`; rejects a title addition when the current snapshot already contains one |
+| `add_database_column` | Add a column to a database block | Supports `title`, `rich-text`, `select`, `multi-select`, `number`, `checkbox`, `link`, and `date`; rejects a title addition when the current snapshot already contains one. Every column gets AFFiNE's default settings `data`; number columns accept `decimal` (0-8, default 0) and `format` (default `number`) |
+| `update_database_column` | Rename a column, set number `decimal`/`format`, or set width | Type changes are rejected; cell values are not touched |
+| `repair_database_columns` | Add default settings `data` to columns missing it or holding an invalid shape | Fixes blank number cells and dead header menus on columns created by older versions; `dryRun` reports without writing; never touches cells |
 | `add_database_row` | Add a row to a database block | Rich-text and title values accept strings or delta arrays |
 | `delete_database_row` | Delete a row by row block id | Destructive |
-| `read_database_columns` | Read schema metadata, types, options, and view mappings | Useful before edits |
+| `delete_database_column` | Delete a column and its view entries | Destructive; title and grouping columns are rejected; cell values are left in place, as AFFiNE does |
+| `read_database_columns` | Read schema metadata, types, options, settings `data`, and view mappings | Useful before edits; `dataStatus`/`needsRepair` flag columns `repair_database_columns` would fix |
 | `read_database_cells` | Read row titles and decoded cell values | Rich-text titles and cells include plain values and formatting-preserving deltas |
 | `update_database_row` | Update multiple cells on a row at once | Rich-text deltas are preserved; `createOption` defaults to `true` |
+
+For compact exact row lookup, pass `exactLookup: { keyColumnId, keys }` to
+`read_database_cells`. The key must be a literal rich-text column ID, not its
+name; keys are nonblank literal strings and comparison is case-sensitive, with
+no normalization. The mode excludes `rowBlockIds` and `columns` filters. It
+returns `rows: [{ key, rowBlockId, linkedDocId }]`, `populationCount`,
+`matchCount`, `complete`, and the full document `revision`. All matching rows
+are returned in database order, including duplicate keys; duplicate input keys
+are not repeated. Distinct linked-page references in a matching row conflict.
+A missing link is `null`. Only `complete: true` on a verified scoped snapshot
+supports an exact miss; tool errors must never be treated as an empty result.
+The snapshot is re-read to check registration and content stability before
+returning; any detected change fails closed. This does not make independent
+native editor activity transactional.
 
 New rows created by `add_database_row` and `compose_database_from_intent` record the
 authenticated AFFiNE account and creation time in native block metadata. Paragraphs

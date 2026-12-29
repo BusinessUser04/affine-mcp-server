@@ -112,11 +112,11 @@ function makeUpdateSocket({
       pushes.push({ docId: payload.docId, update: payload.update });
       if (payload.docId !== workspaceId) {
         if (pageTimestamp instanceof Error) {
-          acknowledge({ error: { message: pageTimestamp.message } });
+          acknowledge({ data: { accepted: false } });
           return;
         }
         onPagePush?.(payload);
-        acknowledge({ data: { timestamp: pageTimestamp } });
+        acknowledge({ data: { accepted: true, timestamp: pageTimestamp } });
         return;
       }
 
@@ -135,7 +135,7 @@ function makeUpdateSocket({
         acknowledge({ error: { message: "workspace root acknowledgement timed out" } });
         return;
       }
-      acknowledge({ data: { timestamp: pageTimestamp } });
+      acknowledge({ data: { accepted: true, timestamp: pageTimestamp } });
     },
   };
 
@@ -244,15 +244,13 @@ for (const invalidTimestamp of [0, -1]) {
   const workspaceId = `workspace-updated-date-invalid-ack-${invalidTimestamp}`;
   const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
   const transport = makeUpdateSocket({ workspaceId, root, pageTimestamp: invalidTimestamp });
-  const returnedTimestamp = await pushPageDocUpdate(
-    transport.socket,
-    workspaceId,
-    "page-1",
-    changedDocumentUpdate(),
+  await assert.rejects(
+    pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
+    error => error.code === "workspace_write_outcome_unknown",
   );
-  assert.ok(returnedTimestamp > 0, `an invalid ${invalidTimestamp} ACK timestamp falls back to local time`);
-  assert.equal(pageDates(root).get("page-1"), returnedTimestamp,
-    `updatedDate uses the fallback timestamp when the server returns ${invalidTimestamp}`);
+  assert.equal(pageDates(root).get("page-1"), 10, "invalid timestamp must not fabricate metadata success");
+  assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
+  assert.equal(transport.rootPushes, 0);
   root.destroy();
 }
 
@@ -266,7 +264,7 @@ for (const invalidTimestamp of [0, -1]) {
   });
   await assert.rejects(
     pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
-    /page write rejected/,
+    /did not accept/,
   );
   assert.equal(transport.rootReads, 0, "a rejected page write never loads or mutates workspace metadata");
   assert.equal(transport.rootPushes, 0);
@@ -321,26 +319,24 @@ for (const invalidTimestamp of [0, -1]) {
   failedRoot.destroy();
 }
 
-for (const transientError of [
+for (const ambiguousError of [
   { name: "INTERNAL_SERVER_ERROR", code: "Internal Server Error", message: "Too many concurrent writings" },
+  { name: "FAILED_TO_SAVE_UPDATES", message: "Failed to save updates" },
   { message: "space:push-doc-update timeout after 10000ms" },
   { code: "ECONNRESET", message: "Connection closed" },
   { name: "ETIMEDOUT", message: "Acknowledgement unavailable" },
 ]) {
-  const workspaceId = "workspace-updated-date-transient";
+  const workspaceId = "workspace-updated-date-ambiguous";
   const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
-  const transport = makeUpdateSocket({
-    workspaceId,
-    root,
-    pageTimestamp: 20,
-    rootPushErrors: [transientError],
-  });
-  assert.equal(await pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()), 20);
-  assert.equal(pageDates(root).get("page-1"), 20, `${JSON.stringify(transientError)}: metadata recovers`);
-  assert.equal(transport.rootPushes, 2);
-  assert.equal(transport.rootReads, 3, "a retry reloads root metadata after the failed-write readback");
-  assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1,
-    "transient metadata recovery never replays page content");
+  const transport = makeUpdateSocket({ workspaceId, root, pageTimestamp: 20, rootPushErrors: [ambiguousError] });
+  await assert.rejects(
+    pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
+    error => error instanceof ToolFailure && error.code === "workspace_page_updated_date_failed",
+  );
+  assert.equal(transport.rootPushes, 1, "ambiguous metadata writes are not replayed");
+  assert.equal(transport.rootReads, 2, "one readback checks ambiguous metadata");
+  assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
+  assert.equal(pageDates(root).get("page-1"), 10);
   root.destroy();
 }
 
@@ -369,7 +365,7 @@ for (const permanentError of [
   await assert.rejects(
     pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
     error => error instanceof ToolFailure && error.code === "workspace_page_updated_date_failed"
-      && error.message.includes(permanentError.message),
+      && (permanentError.name !== "ACCESS_DENIED" || error.message.includes(permanentError.message)),
   );
   assert.equal(transport.rootPushes, 1, "permanent identities and unrelated timeout text never retry metadata");
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
@@ -403,13 +399,13 @@ for (const permanentError of [
     pageTimestamp: 20,
     rootPushErrors: ["Too many concurrent writings"],
     onRootRead(readCount) {
-      if (readCount === 3) root.getMap("meta").get("pages").get(0).set("updatedDate", 30);
+      if (readCount === 2) root.getMap("meta").get("pages").get(0).set("updatedDate", 30);
     },
   });
   await pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate());
   assert.equal(pageDates(root).get("page-1"), 30, "fresh-root confirmation preserves a newer timestamp");
-  assert.equal(transport.rootPushes, 1, "a timestamp advanced during backoff needs no repeated root write");
-  assert.equal(transport.rootReads, 3);
+  assert.equal(transport.rootPushes, 1, "a timestamp advanced before confirmation requires no repeated root write");
+  assert.equal(transport.rootReads, 2);
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
   root.destroy();
 }
@@ -431,10 +427,10 @@ for (const permanentError of [
   assert.equal(failure.isError, true);
   assert.equal(failure.structuredContent.code, "workspace_page_updated_date_failed");
   assert.equal(failure.structuredContent.retryable, false);
-  assert.match(failure.structuredContent.error, /Document page-1 was saved.*Too many concurrent writings/);
+  assert.match(failure.structuredContent.error, /Document page-1 was saved.*write outcome unknown/);
   assert.match(failure.structuredContent.recoveryGuidance, /Do not retry the page mutation/);
-  assert.equal(transport.rootPushes, 4, "the initial metadata attempt has at most three retries");
-  assert.equal(transport.rootReads, 8, "every failed root push receives a confirmation read");
+  assert.equal(transport.rootPushes, 1, "unproved contention never authorizes a second root push");
+  assert.equal(transport.rootReads, 2, "one confirmation read");
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
   assert.equal(pageDates(root).get("page-1"), 10);
   root.destroy();
@@ -456,18 +452,18 @@ for (const permanentError of [
       Y.applyUpdate(saved, Buffer.from(payload.update, "base64"));
     },
   });
-  await pushPageDocUpdate(
+  await assert.rejects(pushPageDocUpdate(
     transport.socket,
     workspaceId,
     "page-1",
     Buffer.from(Y.encodeStateAsUpdate(draft)).toString("base64"),
-  );
+  ), error => error.code === "workspace_page_updated_date_failed");
   assert.deepEqual(saved.getArray("paragraphs").toArray(), paragraphs,
-    "all content, including the final paragraph, persists before metadata recovery completes");
+    "all content, including the final paragraph, persists even when metadata recovery is unconfirmed");
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1,
-    "long content is pushed once even across multiple metadata retries");
-  assert.equal(transport.rootPushes, 3);
-  assert.equal(pageDates(root).get("page-1"), 20);
+    "long content is pushed once, with no metadata replay");
+  assert.equal(transport.rootPushes, 1);
+  assert.equal(pageDates(root).get("page-1"), 10);
   draft.destroy();
   saved.destroy();
   root.destroy();
@@ -756,6 +752,7 @@ for (const permanentError of [
     async pushDocUpdate(_socket, workspaceId, docId, updateBase64) {
       if (docId === docPropertiesDocId(workspaceId)) {
         creatorPushCount += 1;
+        if (creatorMode === "unknown") throw new ToolFailure("creator outcome unknown", "workspace_write_outcome_unknown", "Do not retry");
         if (creatorMode === "persistent-failure") {
           throw new Error("docProperties write failed");
         }
@@ -769,6 +766,7 @@ for (const permanentError of [
       }
       if (docId !== workspaceId) {
         contentPushCount += 1;
+        if (contentMode === "unknown") throw new ToolFailure("content outcome unknown", "workspace_write_outcome_unknown", "Do not retry");
         if (contentMode === "unreadable") {
           throw new Error("content write acknowledgement unavailable");
         }
@@ -788,6 +786,7 @@ for (const permanentError of [
         return Date.now();
       }
       metadataPushCount += 1;
+      if (metadataMode === "unknown") throw new ToolFailure("metadata outcome unknown", "workspace_write_outcome_unknown", "Do not retry");
       metadataUpdates.push(updateBase64);
       if (metadataMode === "ack-lost") {
         Y.applyUpdate(workspaceRoot, Buffer.from(updateBase64, "base64"));
@@ -949,6 +948,25 @@ for (const permanentError of [
     "unreadable creator metadata must stop before a blind properties write");
   creatorLoadMode = "success";
 
+  // The strict transport's unknown code cannot be converted into retry at any
+  // creation stage, even when the injected readback would report absence.
+  for (const failingStage of ["content", "metadata", "creator"]) {
+    contentMode = failingStage === "content" ? "unknown" : "persist";
+    metadataMode = failingStage === "metadata" ? "unknown" : "success";
+    creatorMode = failingStage === "creator" ? "unknown" : "success";
+    const before = [contentPushCount, metadataPushCount, creatorPushCount];
+    const result = await client.callTool({
+      name: "create_doc",
+      arguments: { workspaceId: "workspace-1", title: "Unknown "+failingStage, content: "body" },
+    });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.code, "DOCUMENT_CREATE_UNCERTAIN");
+    assert.equal(result.structuredContent.retryable, false);
+    assert.match(result.structuredContent.recoveryGuidance, /Do not retry document creation/);
+    assert.equal(typeof result.structuredContent.docId, "string");
+    const deltas = [contentPushCount, metadataPushCount, creatorPushCount].map((n,i)=>n-before[i]);
+    assert.deepEqual(deltas, failingStage==="content"?[1,0,0]:failingStage==="metadata"?[1,1,0]:[1,1,1]);
+  }
   await client.close();
   await server.close();
   propertiesDoc.destroy();
