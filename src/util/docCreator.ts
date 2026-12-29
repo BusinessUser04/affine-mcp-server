@@ -1,8 +1,7 @@
+import { captureDocUpdate } from "./docUpdate.js";
 import type { GraphQLClient } from "../graphqlClient.js";
 import * as Y from "yjs";
 import { loadDoc, pushDocUpdate, type WorkspaceSocket } from "../ws.js";
-import { ToolFailure } from "./mcp.js";
-import { disposeSnapshotDoc } from "./disposeDoc.js";
 
 export type DocumentCreatorTransport = {
   loadDoc: typeof loadDoc;
@@ -41,12 +40,11 @@ export async function readDocumentCreator(
   const propertiesDoc = new Y.Doc();
   try {
     Y.applyUpdate(propertiesDoc, Buffer.from(snapshot.missing, "base64"));
-    if (propertiesDoc.store.pendingStructs || propertiesDoc.store.pendingDs) throw new Error("Document creator snapshot contains unresolved Yjs dependencies.");
     if (!propertiesDoc.share.has(docId)) return null;
     const record = propertiesDoc.getMap(docId);
     return { id: record.get("id"), createdBy: record.get("createdBy") };
   } finally {
-    disposeSnapshotDoc(propertiesDoc);
+    propertiesDoc.destroy();
   }
 }
 
@@ -78,7 +76,6 @@ export async function ensureDocumentCreator(
   try {
     if (typeof snapshot.missing === "string") {
       Y.applyUpdate(propertiesDoc, Buffer.from(snapshot.missing, "base64"));
-      if (propertiesDoc.store.pendingStructs || propertiesDoc.store.pendingDs) throw new Error("Document creator snapshot contains unresolved Yjs dependencies.");
     }
 
     const record = propertiesDoc.getMap(docId);
@@ -89,20 +86,17 @@ export async function ensureDocumentCreator(
     }
     assertCreatorIsValid(existingCreator, docId);
 
-    const previousState = Y.encodeStateVector(propertiesDoc);
+    const pendingUpdate = captureDocUpdate(propertiesDoc);
     const setId = existingId !== docId;
     const setCreator = !hasNonEmptyValue(existingCreator);
     if (!setId && !setCreator) return;
     if (setId) record.set("id", docId);
     if (setCreator) record.set("createdBy", creatorId);
-    const update = Buffer.from(Y.encodeStateAsUpdate(propertiesDoc, previousState)).toString("base64");
+    const update = Buffer.from(pendingUpdate.finish()).toString("base64");
 
     try {
       await transport.pushDocUpdate(socket, workspaceId, docPropertiesDocId(workspaceId), update);
     } catch (writeError) {
-      // Do not erase the transport's uncertain-write state or downgrade it to
-      // a "not persisted" assertion: upper creation paths must never replay.
-      if (writeError instanceof ToolFailure && writeError.code === "workspace_write_outcome_unknown") throw writeError;
       try {
         const confirmed = await readDocumentCreator(socket, workspaceId, docId, transport);
         assertCreatorIsValid(confirmed?.createdBy, docId);
@@ -120,7 +114,7 @@ export async function ensureDocumentCreator(
       throw new Error(`Document creator write was not persisted: ${errorMessage(writeError)}`);
     }
   } finally {
-    disposeSnapshotDoc(propertiesDoc);
+    propertiesDoc.destroy();
   }
 }
 

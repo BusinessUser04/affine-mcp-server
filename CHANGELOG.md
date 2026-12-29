@@ -7,21 +7,301 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- Opt-in compact `read_doc` block projections and `read_database_cells` exact rich-text key lookup. Complete scoped results include a full-content revision; ambiguous, incomplete, or changing snapshots fail closed. Existing default reads keep their response shape.
-- `AFFINE_PUBLIC_URL`: human-facing AFFiNE origin for `url` fields in tool responses, so servers that reach AFFiNE over a private address no longer return internal hostnames. API, GraphQL, WebSocket and sign-in traffic still use `AFFINE_BASE_URL`; when unset, links are unchanged. The value must be HTTPS (plain HTTP only for loopback hosts) and must not contain credentials, a query string or a fragment; `AFFINE_ALLOW_INSECURE_HTTP` does not apply to it. The startup log names the link origin.
+### Fork compatibility (local proposal)
+- `AFFINE_PUBLIC_URL`: optional human-facing AFFiNE origin for `url` and `deepLink` fields. API, GraphQL, WebSocket, blob, backup and sign-in traffic keep `AFFINE_BASE_URL`. HTTPS is required except for loopback. When unset, links are unchanged.
+- `list_workspace_tree` omits trashed documents by default and reports `trashedExcluded`; `includeTrash: true` restores upstream output. Trashed snapshots are not loaded. `get_orphan_docs` and `list_children` are unchanged.
 
-### Changed
-- Revision-checked block appends and database row inserts/updates validate the same authenticated snapshot used for mutation, avoiding a redundant socket and target-document load. Workspace serialization remains unchanged.
-- All tool links are built in one place (`src/affineLinks.ts`). Workspace and document IDs in document links are now percent-encoded, as workspace links already were. Native AFFiNE IDs contain only URL-safe characters, so their links do not change.
-
+## [3.22.1] - 2026-12-29
 
 ### Fixed
-- Reconcile ambiguous mutation acknowledgements with a bounded exact content readback, including Yjs deletions. Never blindly replay an uncertain write; distinguish known pre-commit denials from unconfirmed outcomes. Guard workspace metadata against incomplete snapshots and duplicate registrations.
+- Recover document properties after repeated edits to the same field when earlier history is split between tables. `list_doc_properties` and the repair preview no longer reject these edits as `doc_property_snapshot_unconfirmed` ([#602](https://github.com/DAWNCR0W/affine-mcp-server/issues/602)).
 
-### Known limitations
-- Release integration qualification is pinned to the immutable official AFFiNE 0.27.4 image. AFFiNE 0.27.5 has a breaking WebSocket sync protocol change and is not yet qualified; an explicit fixture revision override remains available for future compatibility work. No integration test is removed.
-- Compact read verification uses extra snapshot loads; smaller output does not imply lower end-to-end latency. Direct AFFiNE clients are not atomically excluded by the MCP server's revision check.
+## [3.22.0] - 2026-12-29
+
+### Added
+- Preview and verify repairs for missing pre-3.8.4 property history with `affine-mcp repair-doc-properties`. Applying requires an explicit workspace and the preview revision.
+
+### Fixed
+- Show the requested callout icon in AFFiNE. The icon is now stored in `prop:icon` instead of `prop:icon.type` and `prop:icon.unicode`, which the editor ignored. Callouts written by earlier releases still read back, and setting `calloutIcon` on one repairs it.
+- Strip inline `%%` comments and reject `%%{` directives on unquoted mindmap labels, matching shaped nodes, quoted labels, and flowcharts.
+- Let `list_doc_properties` fill gaps in the workspace `docProperties` snapshot from the unscoped `db$docProperties` document. The read is still rejected if the snapshot stays incomplete, and writes are unchanged.
+
+### Changed
+- Update the project lockfile to MCP SDK 1.32.3, Playwright 1.66.1 and TypeScript 7.1.2.
+
+## [3.21.0] - 2026-12-21
+
+### Added
+- Set and read native alignment on images, paragraphs, headings, quotes, lists and tables. Single and batch edits preserve the block ID and existing content.
+- Allow operators to opt into `read_doc` content-only results when the workspace root has pending Yjs updates. Complete pages remain readable with a warning, no tags and a null revision.
+
+### Changed
+- Name the server-side `AFFINE_BLOB_UPLOAD_FILE_ROOTS` setting when file uploads are disabled.
+- Update the lockfile to `markdown-it` 14.3.4 and `linkify-it` 5.0.4. Refresh Playwright, tsx and the Node.js types used during development.
+
+### Fixed
+- Identify the failed snapshot on document reads and block edits. Reject invalid snapshots before single and batch block edits can save content. Check legacy page registration before dispatch.
+
+## [3.20.0] - 2026-12-15
+
+### Added
+- Page through filtered database rows and CSV exports. Pass the first page's `pageRevision` to detect edits between pages.
+
+### Changed
+- Decode only selected document blocks for scoped reads. Reuse text and tables when returning both native blocks and Markdown.
+- Decode output cells only for returned rows, reuse select options and compute each sort key before sorting.
+- Decode each visible native table cell once. Read only the target cell for an edit and skip cell text when changing column widths.
+- Speed up local CLI commands by deferring server imports. `--help <command>` now shows the same usage as `help <command>`.
+- Cache inconclusive WebSocket compatibility results for five seconds and retry on the next connection after expiry. Release timers and listeners on immediate send failures and use default timeouts for invalid settings.
+- Keep the README and examples in English. Check README headings, JSON examples and non-English lettering in CI.
+- Extend local and hybrid spacing matches to Han and Japanese kana, Thai, Lao, Khmer and Myanmar text alongside Hangul. Index Unicode text with SQLite when available and improve offline ranking for unspaced words and combining marks.
+
+### Fixed
+- Stream progress and server requests through the stdio HTTP bridge. Return a completed result or error without waiting for the event stream to close.
+- Export deep and wide documents without exhausting the JavaScript call stack. Keep nested callouts, list order and existing Markdown warnings.
+- Preserve linked page IDs in database titles stored as legacy rich-text deltas.
+- Finish writing CLI output before exiting so large JSON snapshots reach pipes intact. Include `all` in the list of snippet targets when the target is missing.
+- Include visible table cells, formatting and native captions in backup Markdown while preserving native checkpoints and bundle limits.
+- Match normalized text in `find_blocks` while returning the original spelling. Avoid marking a complete index response as partial just because it fills the requested limit.
+- Keep incomplete GitHub labels and Notion relations out of sync inputs. Read GitHub GraphQL edges and preserve whitespace between Notion text runs.
+- Keep character clusters intact in search excerpts, document and patch previews, and imported titles. Estimate canvas label widths without counting joined emoji or decomposed letters multiple times.
+- Count bookmarks and live database links in workspace audits. Report targets beyond a partial scan separately from failed reads.
+
+## [3.19.0] - 2026-12-14
+
+### Added
+- Add bounded workspace audits, portable native backups, local semantic search and import adapters for document and row exports.
+- Add revision-checked text patches, snapshot recovery, keyed database sync and CSV, durable operation receipts, editable Mermaid diagrams and canvas layout.
+- Search readable documents without a provider or preselected IDs. Add paged local search, incremental in-memory SQLite FTS5, Hangul spacing support and offline hybrid ranking.
+- Add indexed and scoped workspace text search, official MCP discovery and reads, guided setup, focused profiles, deployment and caller restrictions, and opt-in protocol 2 lifecycle operations.
+
+### Fixed
+- Verify the requested public sharing state, workspace initialization, profile changes and document revisions before reporting success. Reject incomplete snapshots during patching, template cloning and export.
+- Isolate operation receipts by upstream headers, validate write confirmations, honor saved login settings and skip expired cookies. Propagate cancellation through the local HTTP bridge and semantic search.
+- Reject ambiguous or lossy database keys and keep literal apostrophes in third-party CSV. Use `spreadsheetEscaped: true` to reverse formula protection when reimporting this server's CSV exports.
+- Preserve native attachment data and connector label positions. Check download lengths before committing file output. Report unconfirmed blob deletions or cleanup when AFFiNE might have applied the change before an error. Reject inconsistent pagination or history data.
+- Verify official MCP scoped hits against the selected documents' Markdown when the search provider is unavailable. Report incomplete coverage and keep native credentials separate.
+- Prevent writes from incomplete Yjs snapshots, destructive edits to shared block trees, ambiguous table layouts and accidental removal of database rows with stored cells.
+- Preserve template row values, document links, page-visible notes, connector bindings and label bounds. Reject truncated file downloads and verify attachments before snapshot recovery.
+- Verify document lifecycle, workspace, icon and property changes against authoritative results. Distinguish rejected operations from uncertain writes and accept minimal operation receipts.
+- Bind saved credentials and headers to their AFFiNE endpoint. Isolate OAuth sessions without a subject and check signing keys and the configured GraphQL endpoint during readiness probes.
+- Require observed successful tool calls from each assigned fixture before granting focused coverage in comprehensive tests.
+- Keep file names such as `README.md`, `setup.py`, and `build.sh` as plain text in Markdown imports instead of storing them as links or bookmarks to `http://readme.md`. Text is now linked automatically only when it has a scheme, starts with `www.`, or is an email address, so a bare domain such as `example.com` also stays plain text. Write `https://example.com` or `[example.com](https://example.com)` to link it.
+- Protect attachment cells when removing or detaching the last image or attachment block that keeps a file reachable.
+- Keep columns with duplicate names or conflicting IDs distinct in database reads, filters, sorting and edits. Ambiguous names now return candidate IDs.
+- Preserve standalone relative links and anchors during Markdown import. Report image portability limits and reuse native images when the original document or template provides the matching block. Images appended to the edgeless surface start at a visible 100 × 100 size.
+- Limit the realtime check in `doctor` to the selected workspace and report specific sync version and protocol errors.
+
+### Changed
+- Use Node.js 24 for local development and Docker images. Keep CLI compatibility from Node.js 20.18.1.
+- Test stable and beta AFFiNE servers and both native Docker architectures in CI.
+- Raise the minimum runtime versions of `form-data` to 4.0.7, `jose` to 6.3.1 and `undici` to 7.30.5, and verify installed package dependencies.
+
+## [3.18.0] - 2026-12-10
+
+### Added
+- Support attachment database columns. Writing a file reference to a cell requires an attachment or image block with the same blob key in the database document, so AFFiNE recognizes the file during storage cleanup. Read and clear existing attachment cells, and find empty cells with the `empty` filter.
+
+## [3.17.3] - 2026-12-08
+
+### Fixed
+- Return the blob key and file metadata of attachment blocks, so their files can be downloaded with `get_blob`: `read_doc` and `get_edgeless_canvas` include `sourceId`, `blobUri`, `name`, `size`, `mimeType`, `caption`, and `embed`, image rows also include `blobUri`, and Markdown exports render attachments as `[name](affine://blob/<key>)` links instead of an unsupported placeholder. Export also reports fidelity loss because Markdown re-import cannot restore attachment blocks or their metadata from links.
+
+## [3.17.2] - 2026-12-07
+
+### Security
+- Use `cross-spawn` 7.1.2 and `ws` 8.23.1 in source, Docker, and npm distributions.
+
+### Fixed
+- Read deep documents and cyclic workspace hierarchies safely. Keep self-linked orphans visible, skip confirmed dangling links during move validation, and clean up duplicate metadata for deleted documents.
+- Preserve legacy rich text, inline links, and table cells across reads and edits. Clean up canvas membership on deletion and Markdown replacement, prevent frame and group cycles, and measure nested groups when fitting a frame. Keep canvas notes readable when their nested preview exceeds the response depth limit.
+- Preserve native template embeds, membership, tags, and literal variable values. Report unconfirmed template tags with the existing document ID. Honor an explicitly empty semantic section list.
+- Reject ambiguous database column names and invalid numeric or date cells. Preserve special column names in results and skip writes for empty row edits.
+- Save workspace blueprints in one update, prevent folder cycles, and evaluate collection rules without loading content for metadata-only predicates.
+- Honor comment offsets, keep notification response fields consistent with their schemas, and reject malformed attachment and collaboration acknowledgements.
+- Preserve configured login routing headers, reject login redirects, return a clear authentication error for an empty current user, and keep legacy SSE sessions active while tools run. Forward the negotiated MCP protocol version through the stdio HTTP bridge.
+
+## [3.17.1] - 2026-12-07
+
+### Fixed
+- Clean up native edgeless group references to deleted document embeds when moving a document to another parent.
+
+### Changed
+- Update locked `jose` from 6.2.18 to 6.2.19 (#540).
+- Update development-only `@types/node` from 24.19.2 to 24.19.4 (#541).
+
+## [3.17.0] - 2026-12-03
+
+### Changed
+- Keep `tools/list` and capability discovery aligned with OAuth and profile filters. The `docs.table` group covers table cell and width edits. The `docs.edgeless` group leaves generic `delete_block` available. To keep it hidden, add it to `AFFINE_DISABLED_TOOLS` (#534).
+- Use canonical document revisions across equivalent AFFiNE snapshots and apply pending updates consistently between the Yjs and native engines (#535).
+- Refresh the README with a shorter quick start, compatibility guidance, and a canvas example (#537).
+- Bound Unicode processing for outline previews and length-limited Markdown exports.
+- Skip remote database maintenance writes when the stored state is already current.
+- Reuse visible subtree measurements when laying out native mindmaps.
+- Avoid repeated rich-text flattening when importing multiline Markdown list items.
+- Serialize JSON objects and arrays once when preparing MCP text and structured responses.
+- Batch native table axis writes when inserting into legacy tables.
+- Avoid writing explorer icons that are already present or already cleared.
+
+### Added
+- Add the opt-in `compact` profile, which uses the batch canvas, database, and block tools in place of five single-item entries (#535).
+- Add an opt-in `get_capabilities` summary with the active profile and tool counts (#536).
+- Add `return: "minimal"` to `update_database_rows` and `return: "after" | "minimal"` to `update_blocks` (#535).
+- Accept a readable source `docId` in `get_blob` for deployments that require document-scoped blob access (#535).
+- Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
+- `get_blob` accepts `outputPath` to save a blob to the server host and return its metadata (`path`, `contentType`, `size`, `sha256`). This requires `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` and a server configuration that allows file writes. Files are created with mode `0600` on POSIX and replaced only with `overwrite: true`. Calls without `outputPath` remain inline.
+- Let `list_comments` skip comment and reply snapshots for metadata-only reads.
+- Add opt-in node pagination to `get_mindmap` for large native mindmaps.
+- Add opt-in compact title search results with IDs, titles, and trash status.
+- Add a metadata-only mode to `list_notifications` that skips notification bodies.
+- Add metadata-only blob reads for size and checksum checks without returning the binary payload.
+
+### Fixed
+- Rewrite inline document references when moving a page and remove source canvas frame membership when moving blocks (#534).
+- Report which parts of a move were confirmed when a verification read fails.
+- Restore blob uploads, native document creation and template use, and app-property handling on AFFiNE 0.27.5-beta.4. Report partial document deletion while AFFiNE still serves its content (#535).
+- Serialize competing blob downloads to the same file and bound waits for a busy destination and for blob protocol detection.
+- Preserve every destination when importing Markdown paragraphs that contain multiple links.
+- Support `--help` and `-h` on CLI subcommands.
+- Validate upstream GraphQL response envelopes so malformed responses produce actionable errors.
+- Limit WebSocket compatibility discovery responses to 64 KiB.
+- Preserve and read cells in older databases that store rows as plain records.
+- Persist automatically created select options without losing metadata or existing choices in older databases.
+- Include implicit table and kanban columns in the schema used to update view order.
+- Preserve finite edgeless bounds stored in exponent notation.
+- Keep fractional child bounds fully inside automatically sized frames.
+- Export inline Markdown code with many backtick runs without exceeding the JavaScript argument limit.
+- Preserve inline code formatting and literal pipes in exported Markdown table cells.
+- Preserve formatted and escaped admonition markers as quote text during Markdown import.
+- Preserve escaped closing dollar pairs in multiline Markdown math.
+- Include focused database, table, and block regressions in the comprehensive suite so all registered tools receive coverage.
+- Enforce the queued-write timeout even when the event loop is busy.
+- Allow `edit_block_text` to preserve formatting and references in legacy rich-text blocks.
+- Sort and append organize nodes using AFFiNE fractional index ordering.
+- Accept valid multi-megabyte Base64 uploads and avoid re-encoding the uploaded bytes.
+
+## [3.16.0] - 2026-11-30
+
+### Added
+- Create and edit callout emoji, background colors, and body text with `append_block`, `update_block`, and `update_blocks`. Callout appearance is available in `read_doc` and editing snapshots (#497).
+
+### Changed
+- Update the locked `jose` dependency from 6.2.17 to 6.2.18 (#496).
+
+### Fixed
+- Restore realtime reads and writes on AFFiNE 0.27.5+ by selecting `space:join-batch` per connection, subscribing to each document, and sending protocol-1 write intent. Retain legacy joins for 0.27.4 and expose join mode, protocol, and client-version overrides.
+- Bound (2 seconds by default, `AFFINE_WS_INFO_TIMEOUT_MS`) and cache authenticated compatibility discovery, preserve legacy date-form canaries, reject unsupported pre-beta.3 batch servers explicitly, and prevent every mutation when protocol 2 is selected.
+- Reject failed or mismatched join acknowledgements and report socket disconnects immediately, with compatibility guidance for join timeouts and workspace lifecycle mismatches.
+- Replace legacy callout body text in the child paragraph and remove the old container text, keeping reads and edit snapshots consistent.
+
+## [3.15.0] - 2026-11-23
+
+### Added
+- Added revision-checked insertion and deletion of native table rows and columns, and raised table creation limits.
+- `add_table_rows` appends or inserts rows into an existing native AFFiNE table, including tables with more than 20 rows, while preserving its header, existing cells, and column widths. Returns the resulting document `revision`.
+- Optional `return: "after" | "minimal"` on `update_block`, `delete_block`, `append_block`, `append_markdown`, `move_block` and `update_database_row` reduces write response size while retaining revision checks, error recovery details, and partial frame-ownership receipts. Omitted `return` keeps the full response.
+- `read_doc` supports compact/outline views, optional plain text, heading sections, tail blocks, and cursor-style block pagination. Compact reads preserve complete delta arrays for attributed blocks.
+- `export_doc_markdown` supports recent heading sections, heading-text lookup, and a Unicode character budget with explicit truncation.
+- `read_database_cells` supports compact display values, ANDed display-value filters, stable sorting, and a row limit. Capabilities and tool schemas advertise these controls.
+- `edit_block_text` makes targeted rich-text replacements without resending the full block.
+- `find_blocks` returns compact matches for text, heading sections, and page references.
+- `update_database_rows` applies a batch of existing-row edits in one document content write.
+- Added revision-checked database column and option maintenance and in-place view column visibility and ordering.
+
+### Changed
+- Every `read_doc` result includes document-wide `totalBlockCount`, including missing documents (zero). This additive field is the sole intentional default content-response change; all other existing content-response fields remain unchanged.
+- Update the locked Playwright test dependency from 1.65.0 to 1.65.1 (#488).
+
+### Fixed
+- `update_doc_title` registers a saved page missing from workspace metadata after an interrupted creation and returns the registered document revision for subsequent writes. Other content writes still leave registration to the explicit repair.
+
+## [3.14.0] - 2026-11-18
+
+### Added
+- `get_doc_revision` returns a document revision without its block content. `update_block` returns a revision that subsequent edits can use as `expectedRevision` (#470).
+- Successful document-content mutations return their resulting revision, including no-ops. `delete_doc` returns `revision: null` only after verified absence; partial and error outcomes omit it (#470).
+- `read_doc` can return selected blocks with their native formatting and links, and reports missing block IDs. `update_blocks` validates and saves multiple existing block edits in one document update (#471).
+
+### Fixed
+- Keep the document revision when both stored titles already match. Verify the workspace timestamp mirror when repairing the page title and validate `delete_doc` revision fields against the deletion outcome.
+- Share one socket acknowledgement timeout across retries for the automatic registration read before a tracked mutation loads its target. Explicit workspace-root reads use the normal single-attempt timeout.
+
+## [3.13.1] - 2026-11-16
+
+### Security
+- Update Undici from 7.30.1 to 7.30.2 and require `^7.30.2`. This includes six upstream security fixes covering redirect/cache isolation, credential stripping, cache replay errors, and integrity metadata parsing (#465).
+
+### Changed
+- Update locked jose from 6.2.15 to 6.2.17, including fixes for invalid general JWS/JWE options and negative `maxTokenAge` values (#466).
+- Update Playwright to 1.65.0 and the pinned Docker login action to 4.8.0 (#467, #464).
+- Keep ARM64 release image builds on the Ubuntu 24.04 runner (#463).
+
+## [3.13.0] - 2026-11-12
+
+### Added
+- `add_database_rows` adds many rows to a database block in one atomic write; an invalid row rejects the whole call.
+- `compose_database_from_intent` supports `intent: "table"`: a table view with an automatic Title column, your own `columns`, and optional `seedRows`, created in one call.
+- `add_surface_elements` and `update_surface_elements` write many canvas elements in one atomic call. `add_surface_elements` items accept a local `key` that later connectors can use as `sourceId`/`targetId`, so a whole diagram is built in one call.
+- `list_surface_elements` and `get_edgeless_canvas` accept `compact` to return only id, type, index, geometry, text and links.
+- `add_database_view` adds table or kanban views to an existing database. Table views also support native databases with no column definitions; kanban requires a select or multi-select grouping column. The tool supports optional document revision checks and counts all stored views, including unnamed views.
+- `create_mindmap` accepts an optional nested `children` outline and builds the whole map in one call; the outline is validated against the 500-node and depth limits before anything is written.
+- Mindmap creation, node edits, reparenting, layout and style tools accept `compact` to return `nodeCount` and ids with an empty `nodes` list, which keeps responses small for large maps.
+- Document the native mindmap rendering caveat and the shapes-and-connectors fallback in `docs/native-mindmaps.md`.
+- `get_capabilities` reports `blobUpload.filePath` (whether `AFFINE_BLOB_UPLOAD_FILE_ROOTS` enables disk-path uploads) and `blobUpload.inline`, so clients can tell before calling `upload_blob`.
+
+### Fixed
+- `delete_surface_element` on a native mindmap now deletes the mindmap's node shapes instead of leaving them orphaned on the canvas, and reports them in `deletedNodes`. With `pruneConnectors: true`, external connectors bound to any deleted node are also removed and reported in `prunedConnectors`.
+- Preserve nested bullet, numbered, and task lists during Markdown creation, append, replacement, and export (#456). Child items retain their native hierarchy, inline formatting, and checked state; preflight validates the same recursive insertion path before creating a document, and block counts include descendants.
+- Number columns created by `add_database_column` (and by database intent / data view presets) now store BlockSuite's default property data `{ decimal: 0, format: "number" }`, so the AFFiNE UI renders their cells instead of showing them blank (#457). Select and multi-select columns created without options get an empty `options` list for the same reason, and other types get `{}`. Writing a value to an existing number column that has no property data adds the default data, which repairs columns created by earlier versions.
+- Batch surface writes support `expectedRevision`, matching the single-element tools. Single and batch surface additions/updates reject malformed layer indexes and nonexistent connector endpoint IDs before saving; existing surface elements, image/edgeless blocks and earlier batch keys remain valid connector targets.
+- Groups reject missing, non-GFX, self-referencing and cyclic members before saving. Compact canvas reads retain connector `labelXYWH` bounds, and table-view responses report `groupBy: null` to match stored state.
+- Initialize database intent columns and seed rows in one content update. Invalid custom columns or seed cells no longer leave a partially created database in the document.
+- `add_database_rows` accepts the shared document `expectedRevision` precondition and rejects stale batches before changing any rows.
+- Reject duplicate custom table column names, including case/whitespace variants and the implicit Title column, before composition instead of dropping later options or inflating the added-column count.
+- Prevent single and batch groups from sharing individual native mindmap nodes, preserving native read/edit validity. Grouping the whole mindmap remains supported.
+- Attach a validated mindmap outline before styling and laying out its completed tree, avoiding repeated intermediate Yjs writes as the tree grows.
+- Reject creation or explicit replacement of empty connector endpoints before persistence; explicit positions remain valid free endpoints and omitted endpoints in partial updates are preserved.
+
+### Security
+- Refresh vulnerable runtime dependencies: body-parser to 2.4.0, Zod to 4.6.7, @hono/node-server to 2.1.7, Hono to 4.13.18, fast-uri to 3.1.9, ip-address to 10.7.6, and qs to 6.17.1. Preserve legacy tool schemas through `zod/v3` compatibility imports.
+- Require MCP SDK 1.32.2 or newer and reject tool arguments above 20,000 nested object members and array elements before tool-input schema validation on both stdio and HTTP transports. Larger batches must be split into smaller calls.
+
+## [3.12.0] - 2026-11-09
+
+### Added
+- `append_block` positions `image` blocks on the edgeless canvas: `x`/`y`/`width`/`height` now write `prop:xywh` plus `prop:width`/`prop:height`, so images can be laid out and used as `connector` endpoints. Omitting them preserves the previous `[0,0,0,0]` placement.
+- `get_edgeless_canvas` includes `affine:image` blocks with `sourceId`, `caption`, `width`, and `height`; `read_doc` returns `sourceId` for image blocks; `update_edgeless_block` moves and resizes image blocks. Together these make an image diagram round-trip: write geometry, read the graph, and fetch pixels with `get_blob`. Only images attached to the surface block are reported as canvas blocks; images inside page notes stay in `read_doc`.
+
+### Fixed
+- Allocate distinct canvas layer keys for appended edgeless blocks and surface elements. Frames keep their native background layering and receive separate, increasing presentation keys, so sequentially created frames present in creation order instead of sharing `a0` (#447). `get_edgeless_canvas` includes each frame's `presentationIndex`.
+- Positioned `image` blocks now store the same effective size in `prop:width`/`prop:height` as in `prop:xywh`, so a position without explicit dimensions no longer reports 0x0 dimensions for a 100x100 image.
+- `update_edgeless_block` rejects `image` dimensions that are not integers from 1 to 10000 instead of persisting an invalid or invisible block.
+- Images that reach the surface without geometry (explicit `placement`, or `move_block`) reuse their stored `prop:width`/`prop:height` and default only a missing dimension to 100, instead of an invisible zero-size block or a forced 100x100.
+- `read_doc` returns `caption` and `bounds` for image blocks, so note-contained images stay fully described even though `get_edgeless_canvas` lists only surface-parented images.
+- `move_block` maps `affine:image` to the image placement type, so images can be moved onto the surface under strict validation.
+- `update_edgeless_block` reports `background` under `ignored` for image blocks, which have no background property.
+- `update_edgeless_block` keeps the stored `prop:width`/`prop:height` when only `x`/`y` are supplied, instead of copying a zero `prop:xywh` back into the block.
+- Moving a page image to the surface prefers its stored dimensions, so a resize made in the AFFiNE editor is not reverted by a stale `prop:xywh`.
+- `update_edgeless_block` uses the same precedence: a page image keeps its editor-updated stored size when only `x`/`y` change, while surface images keep `xywh`.
+- `move_block` copies a surface image's canvas dimensions into `prop:width`/`prop:height` when it moves into the page flow (note, paragraph, or list), so a later position-only update cannot revive stale values.
+
+### Changed
+- Update locked jose from 6.2.13 to 6.2.15 (#445).
+
+## [3.11.0] - 2026-11-02
+
+### Fixed
+- Send only locally captured Yjs transactions for document and workspace mutations, including deletion-only edits, instead of replaying accumulated historical delete sets on every write (#416). Existing stored history is preserved, not compacted.
+
+### Added
+- `append_block` accepts an optional `preview` boolean for code blocks, `update_block` accepts optional `language` and `preview` for code blocks, and `read_doc` and block snapshots return the code block `preview` state. Omitted fields keep the existing behavior.
+- `get_blob` downloads a workspace blob by key or `affine://blob/<key>` reference, so clients can read the files behind image and attachment blocks. Supported inline images (PNG, JPEG, GIF, and WebP) are returned as MCP image content with `{ key, contentType, size, sha256 }` metadata. The tool is read-only and grouped under `blobs.read`, so it stays enabled with `AFFINE_DISABLED_GROUPS=destructive` and the `read_only` profile.
+- `upload_blob` accepts `filePath` as an alternative to inline `content`. The `filePath` mode streams a file from the server host without Base64, is disabled by default, and is limited to directories in `AFFINE_BLOB_UPLOAD_FILE_ROOTS`; inline `content` uploads remain available (#433).
+
+### Changed
+- Update locked MCP SDK, jose, undici, markdown-it, and Playwright dependencies, including the undici and markdown-it security fixes. Update the pinned Docker login action.
+- Run TypeScript regression suites through the supported Node loader without optional CLI IPC sockets.
 
 ## [3.10.2] - 2026-10-26
 
@@ -1013,4 +1293,21 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [1.4.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v1.4.0
 [1.3.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v1.3.0
 [1.6.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v1.6.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.10.2...HEAD
+[3.11.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.11.0
+[3.12.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.12.0
+[3.13.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.13.0
+[3.13.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.13.1
+[3.14.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.14.0
+[3.15.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.15.0
+[3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
+[3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
+[3.17.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.1
+[3.17.2]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.2
+[3.17.3]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.3
+[3.18.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.18.0
+[3.19.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.19.0
+[3.20.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.20.0
+[3.21.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.21.0
+[3.22.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.22.0
+[3.22.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.22.1
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.22.1...HEAD

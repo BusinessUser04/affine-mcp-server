@@ -20,6 +20,7 @@ import {
   parentLinkWarningOrThrow,
   requestListDocsWithPublicFallback,
   removeEmbeddedLinkedDocumentBlocks,
+  removeInlineLinkedDocumentReferences,
   registerDocTools,
 } from "../dist/tools/docs.js";
 
@@ -67,6 +68,8 @@ function makeUpdateSocket({
   workspaceId,
   root,
   pageTimestamp = 100,
+  pageAck,
+  noPageAck = false,
   rootMode = "success",
   rootReadBarrier = 0,
   rootUnavailable = false,
@@ -112,11 +115,12 @@ function makeUpdateSocket({
       pushes.push({ docId: payload.docId, update: payload.update });
       if (payload.docId !== workspaceId) {
         if (pageTimestamp instanceof Error) {
-          acknowledge({ data: { accepted: false } });
+          acknowledge({ error: { message: pageTimestamp.message } });
           return;
         }
         onPagePush?.(payload);
-        acknowledge({ data: { accepted: true, timestamp: pageTimestamp } });
+        if (noPageAck) return;
+        acknowledge(pageAck ?? { data: { accepted: true, timestamp: pageTimestamp } });
         return;
       }
 
@@ -135,7 +139,7 @@ function makeUpdateSocket({
         acknowledge({ error: { message: "workspace root acknowledgement timed out" } });
         return;
       }
-      acknowledge({ data: { accepted: true, timestamp: pageTimestamp } });
+      acknowledge({ data: { timestamp: pageTimestamp } });
     },
   };
 
@@ -244,13 +248,68 @@ for (const invalidTimestamp of [0, -1]) {
   const workspaceId = `workspace-updated-date-invalid-ack-${invalidTimestamp}`;
   const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
   const transport = makeUpdateSocket({ workspaceId, root, pageTimestamp: invalidTimestamp });
-  await assert.rejects(
-    pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
-    error => error.code === "workspace_write_outcome_unknown",
+  const returnedTimestamp = await pushPageDocUpdate(
+    transport.socket,
+    workspaceId,
+    "page-1",
+    changedDocumentUpdate(),
   );
-  assert.equal(pageDates(root).get("page-1"), 10, "invalid timestamp must not fabricate metadata success");
-  assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
-  assert.equal(transport.rootPushes, 0);
+  assert.ok(returnedTimestamp > 0, `an invalid ${invalidTimestamp} ACK timestamp falls back to local time`);
+  assert.equal(pageDates(root).get("page-1"), returnedTimestamp,
+    `updatedDate uses the fallback timestamp when the server returns ${invalidTimestamp}`);
+  root.destroy();
+}
+
+{
+  const workspaceId = "workspace-update-strict-ack";
+  const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
+  const transport = makeUpdateSocket({ workspaceId, root, pageTimestamp: 20 });
+  assert.equal(await pushPageDocUpdate(
+    transport.socket, workspaceId, "page-1", changedDocumentUpdate(), { requireAcknowledgement: true },
+  ), 20, "strict mode returns the confirmed server timestamp");
+  root.destroy();
+}
+
+for (const pageAck of [false, {}, { data: {} }]) {
+  const workspaceId = "workspace-update-malformed-ack";
+  const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
+  const transport = makeUpdateSocket({ workspaceId, root, pageAck });
+  await assert.rejects(
+    pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate(), { requireAcknowledgement: true }),
+    error => error instanceof ToolFailure && error.code === "write_ack_uncertain"
+      && /Read the document before retrying/.test(error.message),
+  );
+  assert.equal(transport.rootReads, 0, "an uncertain page acknowledgement skips metadata mirroring");
+  root.destroy();
+}
+
+{
+  const workspaceId = "workspace-update-timeout-ack";
+  const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
+  const transport = makeUpdateSocket({ workspaceId, root, noPageAck: true });
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = callback => { queueMicrotask(callback); return 0; };
+  try {
+    await assert.rejects(
+      pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate(), { requireAcknowledgement: true }),
+      error => error instanceof ToolFailure && error.code === "write_ack_uncertain",
+      "a push timeout reports an uncertain write instead of a successful fallback timestamp",
+    );
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+  root.destroy();
+}
+
+{
+  const workspaceId = "workspace-update-rejected-ack";
+  const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
+  const transport = makeUpdateSocket({ workspaceId, root, pageTimestamp: new Error("page write rejected") });
+  await assert.rejects(
+    pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate(), { requireAcknowledgement: true }),
+    /page write rejected/,
+    "strict mode preserves explicit server rejections",
+  );
   root.destroy();
 }
 
@@ -264,7 +323,7 @@ for (const invalidTimestamp of [0, -1]) {
   });
   await assert.rejects(
     pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
-    /did not accept/,
+    /page write rejected/,
   );
   assert.equal(transport.rootReads, 0, "a rejected page write never loads or mutates workspace metadata");
   assert.equal(transport.rootPushes, 0);
@@ -319,24 +378,26 @@ for (const invalidTimestamp of [0, -1]) {
   failedRoot.destroy();
 }
 
-for (const ambiguousError of [
+for (const transientError of [
   { name: "INTERNAL_SERVER_ERROR", code: "Internal Server Error", message: "Too many concurrent writings" },
-  { name: "FAILED_TO_SAVE_UPDATES", message: "Failed to save updates" },
   { message: "space:push-doc-update timeout after 10000ms" },
   { code: "ECONNRESET", message: "Connection closed" },
   { name: "ETIMEDOUT", message: "Acknowledgement unavailable" },
 ]) {
-  const workspaceId = "workspace-updated-date-ambiguous";
+  const workspaceId = "workspace-updated-date-transient";
   const root = workspaceRootWithPages([{ id: "page-1", updatedDate: 10 }]);
-  const transport = makeUpdateSocket({ workspaceId, root, pageTimestamp: 20, rootPushErrors: [ambiguousError] });
-  await assert.rejects(
-    pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
-    error => error instanceof ToolFailure && error.code === "workspace_page_updated_date_failed",
-  );
-  assert.equal(transport.rootPushes, 1, "ambiguous metadata writes are not replayed");
-  assert.equal(transport.rootReads, 2, "one readback checks ambiguous metadata");
-  assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
-  assert.equal(pageDates(root).get("page-1"), 10);
+  const transport = makeUpdateSocket({
+    workspaceId,
+    root,
+    pageTimestamp: 20,
+    rootPushErrors: [transientError],
+  });
+  assert.equal(await pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()), 20);
+  assert.equal(pageDates(root).get("page-1"), 20, `${JSON.stringify(transientError)}: metadata recovers`);
+  assert.equal(transport.rootPushes, 2);
+  assert.equal(transport.rootReads, 3, "a retry reloads root metadata after the failed-write readback");
+  assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1,
+    "transient metadata recovery never replays page content");
   root.destroy();
 }
 
@@ -365,7 +426,7 @@ for (const permanentError of [
   await assert.rejects(
     pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate()),
     error => error instanceof ToolFailure && error.code === "workspace_page_updated_date_failed"
-      && (permanentError.name !== "ACCESS_DENIED" || error.message.includes(permanentError.message)),
+      && error.message.includes(permanentError.message),
   );
   assert.equal(transport.rootPushes, 1, "permanent identities and unrelated timeout text never retry metadata");
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
@@ -399,13 +460,13 @@ for (const permanentError of [
     pageTimestamp: 20,
     rootPushErrors: ["Too many concurrent writings"],
     onRootRead(readCount) {
-      if (readCount === 2) root.getMap("meta").get("pages").get(0).set("updatedDate", 30);
+      if (readCount === 3) root.getMap("meta").get("pages").get(0).set("updatedDate", 30);
     },
   });
   await pushPageDocUpdate(transport.socket, workspaceId, "page-1", changedDocumentUpdate());
   assert.equal(pageDates(root).get("page-1"), 30, "fresh-root confirmation preserves a newer timestamp");
-  assert.equal(transport.rootPushes, 1, "a timestamp advanced before confirmation requires no repeated root write");
-  assert.equal(transport.rootReads, 2);
+  assert.equal(transport.rootPushes, 1, "a timestamp advanced during backoff needs no repeated root write");
+  assert.equal(transport.rootReads, 3);
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
   root.destroy();
 }
@@ -427,10 +488,10 @@ for (const permanentError of [
   assert.equal(failure.isError, true);
   assert.equal(failure.structuredContent.code, "workspace_page_updated_date_failed");
   assert.equal(failure.structuredContent.retryable, false);
-  assert.match(failure.structuredContent.error, /Document page-1 was saved.*write outcome unknown/);
+  assert.match(failure.structuredContent.error, /Document page-1 was saved.*Too many concurrent writings/);
   assert.match(failure.structuredContent.recoveryGuidance, /Do not retry the page mutation/);
-  assert.equal(transport.rootPushes, 1, "unproved contention never authorizes a second root push");
-  assert.equal(transport.rootReads, 2, "one confirmation read");
+  assert.equal(transport.rootPushes, 4, "the initial metadata attempt has at most three retries");
+  assert.equal(transport.rootReads, 8, "every failed root push receives a confirmation read");
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1);
   assert.equal(pageDates(root).get("page-1"), 10);
   root.destroy();
@@ -452,18 +513,18 @@ for (const permanentError of [
       Y.applyUpdate(saved, Buffer.from(payload.update, "base64"));
     },
   });
-  await assert.rejects(pushPageDocUpdate(
+  await pushPageDocUpdate(
     transport.socket,
     workspaceId,
     "page-1",
     Buffer.from(Y.encodeStateAsUpdate(draft)).toString("base64"),
-  ), error => error.code === "workspace_page_updated_date_failed");
+  );
   assert.deepEqual(saved.getArray("paragraphs").toArray(), paragraphs,
-    "all content, including the final paragraph, persists even when metadata recovery is unconfirmed");
+    "all content, including the final paragraph, persists before metadata recovery completes");
   assert.equal(transport.pushes.filter(push => push.docId === "page-1").length, 1,
-    "long content is pushed once, with no metadata replay");
-  assert.equal(transport.rootPushes, 1);
-  assert.equal(pageDates(root).get("page-1"), 10);
+    "long content is pushed once even across multiple metadata retries");
+  assert.equal(transport.rootPushes, 3);
+  assert.equal(pageDates(root).get("page-1"), 20);
   draft.destroy();
   saved.destroy();
   root.destroy();
@@ -555,6 +616,19 @@ for (const permanentError of [
   assert.equal(firstPage.edges[0].node.defaultRole, null);
   assert.deepEqual(firstPage.edges[0].node.tags, ["important"]);
   assert.equal(firstPage.pageInfo.hasNextPage, true);
+
+  const malformedDates = buildWorkspaceListDocsFallbackConnection(
+    "workspace-1",
+    [
+      { ...pages[0], createdAt: 8_640_000_000_000_001, updatedAt: Infinity },
+      { ...pages[1], createdAt: 8_640_000_000_000_000, updatedAt: 0 },
+    ],
+    { first: 2 },
+  );
+  assert.deepEqual(malformedDates.edges.map(({ node }) => [node.createdAt, node.updatedAt]), [
+    [null, null],
+    [new Date(8_640_000_000_000_000).toISOString(), null],
+  ]);
 
   const secondPage = buildWorkspaceListDocsFallbackConnection("workspace-1", pages, {
     first: 5,
@@ -664,6 +738,27 @@ for (const permanentError of [
   assert.equal(partialResponse.structuredContent.retryable, false);
   assert.match(partialResponse.structuredContent.recoveryGuidance, /Do not retry document creation/);
 
+  const tagsError = new DocumentCreationError({
+    workspaceId: "workspace-1",
+    docId: "already-created-template-copy",
+    title: "Template copy",
+    stage: "tags",
+    contentPersisted: true,
+    metadataPersisted: true,
+    cause: "workspace tag acknowledgement failed",
+  });
+  const tagsResponse = documentCreationToolResult(tagsError, "doc.instantiate_template_native");
+  assert.equal(tagsResponse.isError, true);
+  assert.equal(tagsResponse.structuredContent.kind, "doc.instantiate_template_native");
+  assert.equal(tagsResponse.structuredContent.code, "DOCUMENT_CREATE_PARTIAL");
+  assert.equal(tagsResponse.structuredContent.status, "partial");
+  assert.equal(tagsResponse.structuredContent.docId, "already-created-template-copy");
+  assert.equal(tagsResponse.structuredContent.stage, "tags");
+  assert.equal(tagsResponse.structuredContent.contentPersisted, true);
+  assert.equal(tagsResponse.structuredContent.metadataPersisted, true);
+  assert.equal(tagsResponse.structuredContent.retryable, false);
+  assert.match(tagsResponse.structuredContent.recoveryGuidance, /add_tag_to_doc/);
+
   const uncertainError = new DocumentCreationError({
     workspaceId: "workspace-1",
     docId: "doc-possibly-created",
@@ -752,7 +847,6 @@ for (const permanentError of [
     async pushDocUpdate(_socket, workspaceId, docId, updateBase64) {
       if (docId === docPropertiesDocId(workspaceId)) {
         creatorPushCount += 1;
-        if (creatorMode === "unknown") throw new ToolFailure("creator outcome unknown", "workspace_write_outcome_unknown", "Do not retry");
         if (creatorMode === "persistent-failure") {
           throw new Error("docProperties write failed");
         }
@@ -766,13 +860,19 @@ for (const permanentError of [
       }
       if (docId !== workspaceId) {
         contentPushCount += 1;
-        if (contentMode === "unknown") throw new ToolFailure("content outcome unknown", "workspace_write_outcome_unknown", "Do not retry");
         if (contentMode === "unreadable") {
           throw new Error("content write acknowledgement unavailable");
         }
         if (contentMode === "reject-once" && contentRejectRemaining > 0) {
           contentRejectRemaining -= 1;
           throw new Error("content write rejected before persistence");
+        }
+        if (contentMode === "unexpected-content") {
+          const unexpected = new Y.Doc();
+          unexpected.getMap("meta").set("title", "An unrelated document");
+          contentUpdates.set(docId, Buffer.from(Y.encodeStateAsUpdate(unexpected)).toString("base64"));
+          unexpected.destroy();
+          throw new Error("content write acknowledgement unavailable");
         }
         contentUpdates.set(docId, updateBase64);
         if (seedCreatorForNextDoc) {
@@ -786,7 +886,6 @@ for (const permanentError of [
         return Date.now();
       }
       metadataPushCount += 1;
-      if (metadataMode === "unknown") throw new ToolFailure("metadata outcome unknown", "workspace_write_outcome_unknown", "Do not retry");
       metadataUpdates.push(updateBase64);
       if (metadataMode === "ack-lost") {
         Y.applyUpdate(workspaceRoot, Buffer.from(updateBase64, "base64"));
@@ -893,6 +992,19 @@ for (const permanentError of [
   assert.equal(contentUpdates.has(uncertainContent.structuredContent.docId), false);
   assert.equal(metadataPushCount, 5, "unreadable content must stop before metadata mutation");
 
+  contentMode = "unexpected-content";
+  const writesBeforeCollision = [contentPushCount, metadataPushCount, creatorPushCount];
+  const collision = await client.callTool({
+    name: "create_doc",
+    arguments: { workspaceId: "workspace-1", title: "Conflicting content", content: "body" },
+  });
+  assert.equal(collision.isError, true);
+  assert.equal(collision.structuredContent.code, "DOCUMENT_CREATE_UNCERTAIN");
+  assert.equal(collision.structuredContent.contentPersisted, null);
+  assert.deepEqual([contentPushCount, metadataPushCount, creatorPushCount],
+    [writesBeforeCollision[0] + 1, writesBeforeCollision[1], writesBeforeCollision[2]],
+    "an unrelated snapshot must not trigger a replay or link the existing document");
+
   contentMode = "persist";
   creatorMode = "ack-lost";
   const creatorAckLost = await client.callTool({
@@ -948,25 +1060,6 @@ for (const permanentError of [
     "unreadable creator metadata must stop before a blind properties write");
   creatorLoadMode = "success";
 
-  // The strict transport's unknown code cannot be converted into retry at any
-  // creation stage, even when the injected readback would report absence.
-  for (const failingStage of ["content", "metadata", "creator"]) {
-    contentMode = failingStage === "content" ? "unknown" : "persist";
-    metadataMode = failingStage === "metadata" ? "unknown" : "success";
-    creatorMode = failingStage === "creator" ? "unknown" : "success";
-    const before = [contentPushCount, metadataPushCount, creatorPushCount];
-    const result = await client.callTool({
-      name: "create_doc",
-      arguments: { workspaceId: "workspace-1", title: "Unknown "+failingStage, content: "body" },
-    });
-    assert.equal(result.isError, true);
-    assert.equal(result.structuredContent.code, "DOCUMENT_CREATE_UNCERTAIN");
-    assert.equal(result.structuredContent.retryable, false);
-    assert.match(result.structuredContent.recoveryGuidance, /Do not retry document creation/);
-    assert.equal(typeof result.structuredContent.docId, "string");
-    const deltas = [contentPushCount, metadataPushCount, creatorPushCount].map((n,i)=>n-before[i]);
-    assert.deepEqual(deltas, failingStage==="content"?[1,0,0]:failingStage==="metadata"?[1,1,0]:[1,1,1]);
-  }
   await client.close();
   await server.close();
   propertiesDoc.destroy();
@@ -975,6 +1068,7 @@ for (const permanentError of [
 
 function dependencies(overrides = {}) {
   const events = [];
+  let destinationLinked = false;
   return {
     events,
     value: {
@@ -985,9 +1079,12 @@ function dependencies(overrides = {}) {
       },
       isLinkedToNewParent: async () => {
         events.push("inspect-destination");
-        return false;
+        return destinationLinked;
       },
-      addToNewParent: async () => events.push("add-destination"),
+      addToNewParent: async () => {
+        events.push("add-destination");
+        destinationLinked = true;
+      },
       removeFromOldParent: async () => {
         events.push("remove-source");
         return true;
@@ -1035,16 +1132,43 @@ function dependencies(overrides = {}) {
   const childrenA = new Y.Array();
   const childrenB = new Y.Array();
   childrenA.push(["embed-1", "keep", "embed-1"]);
-  childrenB.push(["embed-2"]);
+  childrenB.push(["embed-2", "unrelated-embed"]);
   parentA.set("sys:children", childrenA);
   parentB.set("sys:children", childrenB);
   blocks.set("parent-a", parentA);
   blocks.set("parent-b", parentB);
 
-  for (const blockId of ["embed-1", "embed-2"]) {
+  const frame = new Y.Map();
+  frame.set("sys:flavour", "affine:frame");
+  frame.set("prop:xywh", "[10,20,300,400]");
+  const frameMembers = new Y.Map([["embed-1", true], ["embed-2", true], ["unrelated-embed", true]]);
+  frame.set("prop:childElementIds", frameMembers);
+  blocks.set("frame", frame);
+
+  const groupMembers = new Y.Map([["embed-1", true], ["unrelated-embed", true], ["nested-group", true]]);
+  const nestedMembers = new Y.Map([["embed-2", true]]);
+  const unrelatedMembers = new Y.Map([["embed-2", true]]);
+  const surface = new Y.Map([
+    ["sys:flavour", "affine:surface"],
+    ["prop:elements", new Y.Map([
+      ["type", "$blocksuite:internal:native$"],
+      ["value", new Y.Map([
+        ["group", new Y.Map([["type", "group"], ["children", groupMembers]])],
+        ["nested-group", new Y.Map([["type", "group"], ["children", nestedMembers]])],
+        ["mindmap", new Y.Map([["type", "mindmap"], ["children", unrelatedMembers]])],
+      ])],
+    ])],
+  ]);
+  blocks.set("surface", surface);
+
+  for (const [blockId, flavour, pageId] of [
+    ["embed-1", "affine:embed-linked-doc", "doc-1"],
+    ["embed-2", "affine:embed-synced-doc", "doc-1"],
+    ["unrelated-embed", "affine:embed-synced-doc", "doc-2"],
+  ]) {
     const embed = new Y.Map();
-    embed.set("sys:flavour", "affine:embed-linked-doc");
-    embed.set("prop:pageId", "doc-1");
+    embed.set("sys:flavour", flavour);
+    embed.set("prop:pageId", pageId);
     blocks.set(blockId, embed);
   }
 
@@ -1053,8 +1177,60 @@ function dependencies(overrides = {}) {
   assert.equal(blocks.has("embed-1"), false);
   assert.equal(blocks.has("embed-2"), false);
   assert.deepEqual(childrenA.toArray(), ["keep"]);
-  assert.deepEqual(childrenB.toArray(), []);
+  assert.deepEqual(childrenB.toArray(), ["unrelated-embed"]);
+  assert.deepEqual([...frameMembers.keys()], ["unrelated-embed"]);
+  assert.equal(frame.get("prop:xywh"), "[10,20,300,400]");
+  assert.deepEqual(groupMembers.toJSON(), { "unrelated-embed": true, "nested-group": true });
+  assert.deepEqual(nestedMembers.toJSON(), {});
+  assert.deepEqual(unrelatedMembers.toJSON(), { "embed-2": true });
+  assert.deepEqual(collectLinkedChildIds(blocks), ["doc-2"]);
   assert.equal(removeEmbeddedLinkedDocumentBlocks(blocks, "doc-1"), 0);
+}
+
+{
+  const doc = new Y.Doc();
+  const blocks = doc.getMap("blocks");
+  const makeTextBlock = (id) => {
+    const block = new Y.Map();
+    const text = new Y.Text();
+    block.set("sys:flavour", "affine:paragraph");
+    block.set("prop:text", text);
+    blocks.set(id, block);
+    return text;
+  };
+
+  const target = { reference: { type: "LinkedPage", pageId: "doc-1" } };
+  const other = { reference: { type: "LinkedPage", pageId: "doc-2" } };
+  const paragraph = makeTextBlock("paragraph");
+  paragraph.applyDelta([
+    { insert: "Before ", attributes: { bold: true } },
+    { insert: "  ", attributes: target },
+    { insert: "Keep label", attributes: { ...target, italic: true } },
+    { insert: "\u200b", attributes: target },
+    { insert: " ", attributes: other },
+    { insert: " after", attributes: { strike: true } },
+  ]);
+
+  const rowTitle = makeTextBlock("row-title");
+  rowTitle.insert(0, " ", target);
+  const database = new Y.Map();
+  database.set("sys:flavour", "affine:database");
+  const rows = new Y.Array();
+  rows.push([["row-title"]]);
+  database.set("sys:children", rows);
+  blocks.set("database", database);
+
+  assert.equal(removeInlineLinkedDocumentReferences(blocks, "doc-1"), 3);
+  assert.deepEqual(paragraph.toDelta(), [
+    { insert: "Before ", attributes: { bold: true } },
+    { insert: "Keep label", attributes: { italic: true } },
+    { insert: " ", attributes: other },
+    { insert: " after", attributes: { strike: true } },
+  ]);
+  assert.deepEqual(rowTitle.toDelta(), [{ insert: " ", attributes: target }]);
+  assert.deepEqual(collectLinkedChildIds(blocks), ["doc-2"]);
+  assert.equal(removeInlineLinkedDocumentReferences(blocks, "doc-1"), 0);
+  doc.destroy();
 }
 
 {
@@ -1084,6 +1260,7 @@ function dependencies(overrides = {}) {
     "cycle",
     "inspect-destination",
     "add-destination",
+    "inspect-destination",
     "remove-source",
   ]);
 }
@@ -1108,6 +1285,70 @@ function dependencies(overrides = {}) {
     /destination unavailable/,
   );
   assert.deepEqual(events, ["add-destination"], "source removal must not run when destination addition fails");
+}
+
+for (const readDestinationAfterWrite of [
+  async () => false,
+  async () => { throw new Error("destination read timed out"); },
+]) {
+  const context = {
+    workspaceId: "workspace-1",
+    docId: "doc-1",
+    toParentDocId: "new-parent",
+    fromParentDocId: "old-parent",
+  };
+  const events = [];
+  let destinationWritten = false;
+  const deps = dependencies({
+    isLinkedToNewParent: async () => {
+      events.push("inspect-destination");
+      return destinationWritten ? readDestinationAfterWrite() : false;
+    },
+    addToNewParent: async () => {
+      events.push("add-destination");
+      destinationWritten = true;
+    },
+    removeFromOldParent: async () => {
+      assert.fail("source removal must wait for a verified destination");
+    },
+  });
+  const outcome = await executeSafeDocumentMove(context, deps.value);
+  const response = documentMoveToolResult(context, outcome);
+  assert.deepEqual(events, ["inspect-destination", "add-destination", "inspect-destination"]);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.code, "DOCUMENT_MOVE_PARTIAL");
+  assert.equal(response.structuredContent.status, "partial");
+  assert.equal(response.structuredContent.linkedToNewParent, false);
+  assert.equal(response.structuredContent.addedToNewParent, false);
+  assert.equal(response.structuredContent.removedFromParent, false);
+  assert.equal(response.structuredContent.retryable, false);
+  assert.match(
+    response.structuredContent.error,
+    /destination link may have been saved.*Source cleanup did not run.*Inspect the destination parent/,
+  );
+}
+
+{
+  const context = {
+    workspaceId: "workspace-1",
+    docId: "doc-1",
+    toParentDocId: "new-parent",
+    fromParentDocId: "old-parent",
+  };
+  const deps = dependencies({ removeFromOldParent: async () => "unverified" });
+  const outcome = await executeSafeDocumentMove(context, deps.value);
+  const response = documentMoveToolResult(context, outcome);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.code, "DOCUMENT_MOVE_PARTIAL");
+  assert.equal(response.structuredContent.status, "partial");
+  assert.equal(response.structuredContent.linkedToNewParent, true);
+  assert.equal(response.structuredContent.addedToNewParent, true);
+  assert.equal(response.structuredContent.removedFromParent, false);
+  assert.equal(response.structuredContent.retryable, false);
+  assert.match(
+    response.structuredContent.error,
+    /destination link was confirmed.*Source cleanup may have been saved.*Inspect the source parent/,
+  );
 }
 
 {

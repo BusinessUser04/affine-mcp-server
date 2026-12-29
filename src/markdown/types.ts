@@ -43,6 +43,7 @@ export type MarkdownOperation =
       style: MarkdownListStyle;
       checked?: boolean;
       deltas?: TextDelta[];
+      children?: MarkdownOperation[];
     }
   | {
       type: "code";
@@ -62,6 +63,11 @@ export type MarkdownOperation =
   | {
       type: "bookmark";
       url: string;
+      caption?: string;
+    }
+  | {
+      type: "image";
+      sourceId: string;
       caption?: string;
     }
   | {
@@ -92,6 +98,8 @@ export type MarkdownRenderableBlock = {
   url: string | null;
   sourceId: string | null;
   caption: string | null;
+  /** File name of an affine:attachment block (prop:name). */
+  name?: string | null;
   tableData: string[][] | null;
   latex?: string | null;
   textDeltas?: TextDelta[] | null;
