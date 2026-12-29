@@ -217,3 +217,33 @@ try {
   await new Promise(resolve => backend.close(resolve));
   rmSync(temporary, { recursive: true, force: true });
 }
+
+{
+  // Read-only tools absorb one brief reset or fast 502; nothing else is retried.
+  async function probe(name, readOnly, fail, signal) {
+    let calls = 0;
+    const run = withToolErrors(async () => ++calls === 1 ? fail() : text({ ok: true }),
+      { toolName: name, readOnly, authMode: 'bearer' });
+    const result = await run({}, { signal });
+    return { calls, value: result.structuredContent };
+  }
+  for (const fail of [() => { throw new Error('ECONNRESET'); }, () => toolError('HTTP 502')]) {
+    const recovered = await probe('read_doc', true, fail);
+    assert.equal(recovered.calls, 2);
+    assert.equal(recovered.value.ok, true);
+  }
+  let attempts = 0;
+  await withToolErrors(async () => { attempts++; throw new Error('ECONNRESET'); },
+    { toolName: 'read_database_cells', readOnly: true, authMode: 'bearer' })();
+  assert.equal(attempts, 2, 'at most one retry');
+  for (const error of ['HTTP 403', 'HTTP 429', 'timeout', 'HTTP 401', 'HTTP 503', 'HTTP 502 timeout', 'HTTP 502 Retry-After']) {
+    assert.equal((await probe('read_doc', true, () => toolError(error))).calls, 1, error);
+  }
+  assert.equal((await probe('read_doc', true, () => toolError('HTTP 502', { retryable: false }))).calls, 1);
+  assert.equal((await probe('read_doc', true, () => toolError('HTTP 502'), AbortSignal.abort())).calls, 1);
+  assert.equal((await probe('list_docs', true, () => toolError('HTTP 502'))).calls, 1, 'only listed reads');
+  // A write is never replayed, even on a fast reset.
+  const write = await probe('append_markdown', false, () => { throw new Error('ECONNRESET'); });
+  assert.equal(write.calls, 1);
+  assert.equal(write.value.retryable, false);
+}

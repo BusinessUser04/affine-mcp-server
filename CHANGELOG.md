@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Fixed
+- Read-only `read_doc`, `get_doc`, `read_database_cells`, `search_docs` and `export_doc_markdown` retry once, after 100–250 ms, when AFFiNE resets the connection or returns HTTP 502 within 1 s. Timeouts, 429, 503, cancelled calls and all writes are never retried.
 - Reconcile ambiguous mutation acknowledgements with a bounded exact content readback, including Yjs deletions. Never blindly replay an uncertain write; distinguish known pre-commit denials from unconfirmed outcomes. Guard workspace metadata against incomplete snapshots and duplicate registrations.
 
 ### Known limitations

@@ -1,3 +1,5 @@
+import { performance } from "node:perf_hooks";
+
 function cloneJsonValue<T>(data: T): T {
   if (data === undefined) {
     return data;
@@ -149,19 +151,43 @@ export function toolError(error: unknown, options: ToolErrorOptions = {}) {
   };
 }
 
+// Adapted from the fork branch codex/affine-transient-read-write-recovery-20261228
+// (read half only). Writes are never replayed here; see src/operations.ts.
+const recoverableReads = new Set(["read_doc", "get_doc", "read_database_cells", "search_docs", "export_doc_markdown"]);
+// Only absorb a brief transport interruption. Never replay a slow timeout or a busy queue.
+const fastFailureMs = 1000;
+
 /** Normalize every handler failure while preserving specific partial-write receipts. */
 export function withToolErrors<T extends (...args: any[]) => any>(
   handler: T,
   context: { toolName: string; authMode: "bearer" | "oauth"; readOnly: boolean },
 ) {
   return async (...args: Parameters<T>) => {
-    try {
-      const result = await handler(...args);
-      if (!result?.isError || !result.structuredContent) return result;
-      const payload = result.structuredContent;
-      return normalize(payload.error || "Tool operation failed", payload);
-    } catch (error) {
-      return normalize(error);
+    const started = performance.now();
+    const first = await attempt();
+    const failure = first?.structuredContent;
+    // One jittered retry for a read-only tool whose AFFiNE request was reset or got a 502 fast.
+    if (!context.readOnly || !recoverableReads.has(context.toolName) || !first?.isError ||
+        failure?.retryable !== true || (failure.causeCode ?? failure.code) !== "upstream_unavailable" ||
+        /timed out|timeout|rate limit|retry-after/i.test(failure.error) ||
+        !/\bECONNRESET\b|\b(?:HTTP|status)\s*502\b/i.test(failure.error) ||
+        performance.now() - started >= fastFailureMs) return first;
+
+    const signal = (args[1] as { signal?: AbortSignal } | undefined)?.signal;
+    if (signal?.aborted) return first;
+    await new Promise(resolve => setTimeout(resolve, 100 + Math.random() * 150));
+    if (signal?.aborted || performance.now() - started >= fastFailureMs) return first;
+    return attempt();
+
+    async function attempt() {
+      try {
+        const result = await handler(...args);
+        if (!result?.isError || !result.structuredContent) return result;
+        const payload = result.structuredContent;
+        return normalize(payload.error || "Tool operation failed", payload);
+      } catch (error) {
+        return normalize(error);
+      }
     }
 
     function normalize(error: unknown, payload?: Record<string, any>) {
