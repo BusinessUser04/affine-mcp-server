@@ -291,6 +291,31 @@ Full-note replacement with `replace_doc_with_markdown` is destructive and requir
 
 For the grouped catalog, notes, and operational caveats, see [docs/tool-reference.md](docs/tool-reference.md).
 
+### Compact reads and mutation recovery
+
+Full document and database reads remain the default. For targeted reads, opt in
+with `read_doc` block IDs and/or fields, or `read_database_cells` exact lookup
+using a rich-text column ID and literal keys. Compact results include the full
+content revision and an explicit completeness result; errors and incomplete
+projections are not evidence of absence. Exact lookup returns every matching row
+in database order, including repeated keys, with the row ID and linked document
+ID (or `null`). It fails closed if the snapshot or link relationship is ambiguous.
+See [document and database reads](docs/tool-reference.md) for the request and
+response contracts.
+
+Revision-checked `append_block`, `add_database_row`, and `update_database_row`
+validate the exact snapshot they edit on a single joined socket. If a mutation
+acknowledgement is lost, the server attempts one exact content readback; an
+unconfirmed outcome is not a retry instruction. Inspect the target before
+resubmitting to avoid duplicates. Independent AFFiNE clients remain outside the
+MCP server's workspace write lock.
+
+Compact results can reduce returned payload size substantially, but checking the
+same snapshot twice adds network round trips. In a disposable 256-row native
+fixture, six alternating reads reduced structured response bytes from 81,216 to
+789 while median latency increased from 78.5 to 121.4 ms. This is an optional
+payload optimization, not a promise of lower latency on every network.
+
 ## Documentation Map
 
 | Document | Purpose |

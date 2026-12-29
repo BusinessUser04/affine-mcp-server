@@ -8,10 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Opt-in compact `read_doc` block projections and `read_database_cells` exact rich-text key lookup. Complete scoped results include a full-content revision; ambiguous, incomplete, or changing snapshots fail closed. Existing default reads keep their response shape.
 - `AFFINE_PUBLIC_URL`: human-facing AFFiNE origin for `url` fields in tool responses, so servers that reach AFFiNE over a private address no longer return internal hostnames. API, GraphQL, WebSocket and sign-in traffic still use `AFFINE_BASE_URL`; when unset, links are unchanged. The value must be HTTPS (plain HTTP only for loopback hosts) and must not contain credentials, a query string or a fragment; `AFFINE_ALLOW_INSECURE_HTTP` does not apply to it. The startup log names the link origin.
 
 ### Changed
+- Revision-checked block appends and database row inserts/updates validate the same authenticated snapshot used for mutation, avoiding a redundant socket and target-document load. Workspace serialization remains unchanged.
 - All tool links are built in one place (`src/affineLinks.ts`). Workspace and document IDs in document links are now percent-encoded, as workspace links already were. Native AFFiNE IDs contain only URL-safe characters, so their links do not change.
+
+
+### Fixed
+- Reconcile ambiguous mutation acknowledgements with a bounded exact content readback, including Yjs deletions. Never blindly replay an uncertain write; distinguish known pre-commit denials from unconfirmed outcomes. Guard workspace metadata against incomplete snapshots and duplicate registrations.
+
+### Known limitations
+- Compact read verification uses extra snapshot loads; smaller output does not imply lower end-to-end latency. Direct AFFiNE clients are not atomically excluded by the MCP server's revision check.
 
 ## [3.10.2] - 2026-10-26
 

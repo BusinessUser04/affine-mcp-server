@@ -201,6 +201,14 @@ For inline-rich-text blocks, `append_block.text`, `update_block.text`, and `upda
 ]
 ```
 
+To opt in to a compact document projection, supply `blockIds` (exact IDs, up to
+4,096) and/or `fields` (`id`, `text`, `linkedDocIds`, `deltas`). `id` is always
+included; the default compact fields are `text` and `linkedDocIds`. An empty ID
+list selects no blocks; missing requested IDs are listed in `missingBlockIds`
+and set `complete: false`. Results follow document order, return the selected
+`blockCount`, and retain the revision of the full document, not just the
+projection. Full-document Markdown is incompatible with projection mode.
+
 `read_doc` block rows and block snapshots returned by editing tools include both flattened `text` and formatting-preserving `deltas`; table rows additionally include the full `tableData` matrix and `tableCellDeltas`. Markdown export still reports and drops inline attributes it cannot represent; use `deltas` for lossless block-level read/modify/write flows.
 
 Inline page references use `{ "insert": " ", "attributes": { "reference": { "type": "LinkedPage", "pageId": "<docId>" } } }`: one ASCII space per reference, with its label resolved by AFFiNE. Block, table-cell, and database rich-text writes reject visible reference labels and missing page IDs before saving. Exact legacy zero-width-space reference markers are normalized to native spaces when written; existing stored documents remain readable.
@@ -260,6 +268,20 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 | `read_database_columns` | Read schema metadata, types, options, settings `data`, and view mappings | Useful before edits; `dataStatus`/`needsRepair` flag columns `repair_database_columns` would fix |
 | `read_database_cells` | Read row titles and decoded cell values | Rich-text titles and cells include plain values and formatting-preserving deltas |
 | `update_database_row` | Update multiple cells on a row at once | Rich-text deltas are preserved; `createOption` defaults to `true` |
+
+For compact exact row lookup, pass `exactLookup: { keyColumnId, keys }` to
+`read_database_cells`. The key must be a literal rich-text column ID, not its
+name; keys are nonblank literal strings and comparison is case-sensitive, with
+no normalization. The mode excludes `rowBlockIds` and `columns` filters. It
+returns `rows: [{ key, rowBlockId, linkedDocId }]`, `populationCount`,
+`matchCount`, `complete`, and the full document `revision`. All matching rows
+are returned in database order, including duplicate keys; duplicate input keys
+are not repeated. Distinct linked-page references in a matching row conflict.
+A missing link is `null`. Only `complete: true` on a verified scoped snapshot
+supports an exact miss; tool errors must never be treated as an empty result.
+The snapshot is re-read to check registration and content stability before
+returning; any detected change fails closed. This does not make independent
+native editor activity transactional.
 
 New rows created by `add_database_row` and `compose_database_from_intent` record the
 authenticated AFFiNE account and creation time in native block metadata. Paragraphs
