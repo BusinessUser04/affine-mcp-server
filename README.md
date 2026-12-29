@@ -238,6 +238,16 @@ instead of starting another full server process.
 
 Node.js 20.18.1 is the minimum supported runtime. CI validates the Node.js 20, 22, 24, and 26 release lines.
 
+This release's self-hosted AFFiNE qualification target is **0.27.4**. The
+Docker-backed release integration suite defaults to the immutable official
+0.27.4 image manifest for both the application and migration service. The
+floating `stable` image has moved to 0.27.5, whose server rejects the legacy
+WebSocket `space:join` protocol and requires batch subscriptions and explicit
+create/update intent. **0.27.5 compatibility is not yet supported or qualified.**
+The integration runner retains an explicit `AFFINE_REVISION` override for future
+compatibility tests. Pinning the disposable test image does not alter any
+production deployment or remove any integration scenario.
+
 | Target | Transport | Recommended auth | Recommended path |
 | --- | --- | --- | --- |
 | Claude Code | stdio | Saved config | [docs/client-setup.md#claude-code](docs/client-setup.md#claude-code) |

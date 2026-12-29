@@ -151,6 +151,7 @@ const generatedEnv = spawnSync(
     env: {
       ...process.env,
       AFFINE_TEST_ENV_FILE: '',
+      AFFINE_REVISION: '',
       AFFINE_ADMIN_PASSWORD: 'p"ass\\word\nline$VALUE${OTHER}$$end',
       DB_PASSWORD: 'db"pass\\word$VALUE${OTHER}$$end',
     },
@@ -162,11 +163,27 @@ try {
   const mode = fs.statSync(generatedEnvPath).mode & 0o777;
   assert.equal(mode, 0o600, 'generated credential env file must be mode 0600');
   const contents = fs.readFileSync(generatedEnvPath, 'utf8');
+  assert.match(contents, /^AFFINE_REVISION="0\.27\.4@sha256:b649f5ce2384ffdf13c23bccf81d759e15973d59d0b0058af65d895a84373099"$/m);
   assert.match(contents, /AFFINE_ADMIN_PASSWORD="p\\"ass\\\\word\\nline\$\$VALUE\$\$\{OTHER\}\$\$\$\$end"/);
   assert.match(contents, /DB_PASSWORD="db\\"pass\\\\word\$\$VALUE\$\$\{OTHER\}\$\$\$\$end"/);
 } finally {
   fs.rmSync(generatedEnvPath, { force: true });
 }
+
+// An explicit compatibility qualification target must remain possible.
+const overrideEnv = spawnSync('bash', [
+  '-c', '. tests/generate-test-env.sh >/dev/null; printf "%s" "$AFFINE_TEST_ENV_FILE"',
+], { cwd: repositoryRoot, encoding: 'utf8', env: {
+  ...process.env, AFFINE_TEST_ENV_FILE: '', AFFINE_REVISION: '0.27.5',
+  AFFINE_ADMIN_PASSWORD: 'fictional-test-password', DB_PASSWORD: 'fictional-db-password',
+} });
+assert.equal(overrideEnv.status, 0);
+try {
+  assert.match(fs.readFileSync(overrideEnv.stdout, 'utf8'), /^AFFINE_REVISION="0\.27\.5"$/m);
+} finally { fs.rmSync(overrideEnv.stdout, { force: true }); }
+const composeSource = fs.readFileSync(path.join(repositoryRoot, 'docker', 'docker-compose.yml'), 'utf8');
+assert.equal((composeSource.match(/image: ghcr\.io\/toeverything\/affine:\$\{AFFINE_REVISION:-stable\}/g) || []).length, 2,
+  'both app and migration must use the exact same test revision');
 
 // Exercise the actual shell retry function without Docker or a live AFFiNE target.
 const e2eRunner = fs.readFileSync(path.join(testDirectory, 'run-e2e.sh'), 'utf8');

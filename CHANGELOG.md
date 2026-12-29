@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reconcile ambiguous mutation acknowledgements with a bounded exact content readback, including Yjs deletions. Never blindly replay an uncertain write; distinguish known pre-commit denials from unconfirmed outcomes. Guard workspace metadata against incomplete snapshots and duplicate registrations.
 
 ### Known limitations
+- Release integration qualification is pinned to the immutable official AFFiNE 0.27.4 image. AFFiNE 0.27.5 has a breaking WebSocket sync protocol change and is not yet qualified; an explicit fixture revision override remains available for future compatibility work. No integration test is removed.
 - Compact read verification uses extra snapshot loads; smaller output does not imply lower end-to-end latency. Direct AFFiNE clients are not atomically excluded by the MCP server's revision check.
 
 ## [3.10.2] - 2026-10-26
