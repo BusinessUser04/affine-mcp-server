@@ -106,6 +106,29 @@ export function validateReleaseGitState(root, { tag, commit, mainRef }, git = ru
   return { commit: resolvedCommit, mainRef, tag };
 }
 
+export function validateForkImageRelease(root, { tag, commit, mainRef, env = process.env }) {
+  if (env.GITHUB_EVENT_NAME !== "push" ||
+      env.GITHUB_REPOSITORY_OWNER !== "SkyeLord101" ||
+      env.GITHUB_REPOSITORY !== "SkyeLord101/affine-mcp-server" ||
+      env.GITHUB_REF !== `refs/tags/${tag}` || env.GITHUB_REF_NAME !== tag) {
+    throw new Error("Fork images require an exact tag push in the authorized fork.");
+  }
+  const match = /^image-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-[A-Za-z0-9_.-]+$/.exec(tag);
+  if (!match || tag.length > 134 || !/^[a-f0-9]{40}$/.test(commit) ||
+      !/^[a-f0-9]{40}$/.test(env.GITHUB_SHA) || mainRef !== "origin/main") {
+    throw new Error("Invalid fork image tag, commit, or main ref.");
+  }
+  validateReleaseMetadata(root, `v${match[1]}`);
+  const tagCommit = runGit(["rev-parse", `refs/tags/${tag}^{commit}`], root);
+  const eventCommit = runGit(["rev-parse", `${env.GITHUB_SHA}^{commit}`], root);
+  const headCommit = runGit(["rev-parse", "HEAD"], root);
+  if (tagCommit !== commit || eventCommit !== commit || headCommit !== commit) {
+    throw new Error("Fork image event, tag, and checkout must resolve to the same commit.");
+  }
+  runGit(["merge-base", "--is-ancestor", commit, mainRef], root);
+  return { tag, version: match[1], imageTag: tag.slice(6), commit, mainRef };
+}
+
 function parseArgs(argv) {
   const values = new Map();
   for (let index = 0; index < argv.length; index += 2) {
@@ -126,6 +149,12 @@ async function main() {
   const commit = args.get("commit") || process.env.GITHUB_SHA || "HEAD";
   const mainRef = args.get("main-ref") || "origin/main";
 
+  if (args.has("fork-image")) {
+    console.log(JSON.stringify({ ok: true, ...validateForkImageRelease(root, {
+      tag: args.get("fork-image"), commit, mainRef,
+    }) }, null, 2));
+    return;
+  }
   const metadata = validateReleaseMetadata(root, tag);
   const gitState = validateReleaseGitState(root, { tag, commit, mainRef });
   console.log(JSON.stringify({ ok: true, ...metadata, ...gitState }, null, 2));

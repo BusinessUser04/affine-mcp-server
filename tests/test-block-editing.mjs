@@ -123,7 +123,10 @@ async function main() {
     taskBlockId: null,
     quoteBlockId: null,
     codeBlockId: null,
+    htmlCodeBlockId: null,
     tableBlockId: null,
+    calloutBlockId: null,
+    calloutIcon: '🧪',
     referenceBlockId: null,
     referenceTableBlockId: null,
     referenceTargetTitle: 'Linked Page Reference Target',
@@ -324,6 +327,67 @@ async function main() {
       'update_block normalizes the exact legacy zero-width LinkedPage sentinel',
     );
 
+    const documentScope = { workspaceId: state.workspaceId, docId: state.docId };
+    const textEditDeltas = [
+      { insert: '유지되는 굵은 글자', attributes: { bold: true } },
+      { insert: ' 초안 ' },
+      { insert: ' ', attributes: referenceAttributes },
+      { insert: ' and an italic ending.', attributes: { italic: true } },
+    ];
+    const editTarget = await call('append_block', {
+      ...documentScope,
+      type: 'paragraph',
+      text: textEditDeltas,
+    });
+    expectTruthy(editTarget.blockId, 'editable rich-text paragraph ID');
+    const editScope = { ...documentScope, blockIds: [editTarget.blockId] };
+    const beforeTextEdit = await call('read_doc', editScope);
+    assert.match(beforeTextEdit.revision, /^[a-f\d]{64}$/);
+    assert.deepEqual(beforeTextEdit.blocks[0].deltas, textEditDeltas);
+
+    const textEdit = await call('edit_block_text', {
+      ...documentScope,
+      blockId: editTarget.blockId,
+      expectedRevision: beforeTextEdit.revision,
+      edits: [{ old_str: '초안', new_str: '최종본' }],
+    });
+    assert.equal(textEdit.updated, true);
+    assert.equal(textEdit.blockId, editTarget.blockId);
+    assert.notEqual(textEdit.revision, beforeTextEdit.revision);
+
+    const afterTextEdit = await call('read_doc', editScope);
+    const expectedTextEditDeltas = textEditDeltas.with(1, { insert: ' 최종본 ' });
+    assert.equal(afterTextEdit.revision, textEdit.revision);
+    assert.deepEqual(afterTextEdit.blocks[0].deltas, expectedTextEditDeltas,
+      'the saved text edit preserves surrounding formatting and the native page link');
+
+    await expectCallError('edit_block_text', {
+      ...documentScope,
+      blockId: editTarget.blockId,
+      expectedRevision: beforeTextEdit.revision,
+      edits: [{ old_str: '최종본', new_str: 'stale write' }],
+    }, /STALE_DOCUMENT_REVISION/);
+    const afterStaleTextEdit = await call('read_doc', editScope);
+    assert.equal(afterStaleTextEdit.revision, textEdit.revision);
+    assert.deepEqual(afterStaleTextEdit.blocks[0].deltas, expectedTextEditDeltas);
+
+    const searchScope = {
+      workspaceId: state.workspaceId,
+      mode: 'scan',
+      docIds: [state.docId],
+      kinds: ['block'],
+    };
+    const editedTextSearch = await call('search_workspace', { ...searchScope, query: '최종본' });
+    assert.equal(editedTextSearch.coverage.scope, 'selected_documents');
+    assert.equal(editedTextSearch.coverage.scannedDocuments, 1);
+    assert.deepEqual(editedTextSearch.results.map(hit => [hit.docId, hit.locator.blockId]), [
+      [state.docId, editTarget.blockId],
+    ]);
+    assert.match(editedTextSearch.results[0].snippet, /최종본/);
+    const oldTextSearch = await call('search_workspace', { ...searchScope, query: '초안' });
+    assert.equal(oldTextSearch.coverage.scannedDocuments, 1);
+    assert.deepEqual(oldTextSearch.results, [], 'the replaced text is absent from a fresh selected-document scan');
+
     const referenceTable = await call('append_block', {
       workspaceId: state.workspaceId,
       docId: state.docId,
@@ -410,6 +474,63 @@ async function main() {
     });
     state.codeBlockId = code?.blockId;
     expectTruthy(state.codeBlockId, 'append_block rich-text code id');
+
+    const htmlCode = await call('append_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      type: 'code',
+      language: 'html',
+      preview: true,
+      text: '<p>Rendered diagram</p>',
+    });
+    state.htmlCodeBlockId = htmlCode?.blockId;
+    expectTruthy(state.htmlCodeBlockId, 'append_block html code id');
+    await expectCallError('append_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      type: 'paragraph',
+      preview: true,
+      text: 'not code',
+    }, /'preview' field can only be used with type='code'/);
+    const codeBlocks = (await call('read_doc', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+    }))?.blocks ?? [];
+    expectEqual(codeBlocks.find(block => block.id === state.htmlCodeBlockId)?.preview, true, 'read_doc returns code preview state');
+    expectEqual(codeBlocks.find(block => block.id === state.codeBlockId)?.preview, null, 'append_block without preview leaves preview unset');
+
+    const codeUpdate = await call('update_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      blockId: state.htmlCodeBlockId,
+      language: 'SVG',
+      preview: false,
+    });
+    assert.deepEqual(codeUpdate?.changed, ['language', 'preview'], 'update_block changes code language and preview');
+    expectEqual(codeUpdate?.previous?.preview, true, 'update_block previous preview state');
+    expectEqual(codeUpdate?.block?.language, 'svg', 'update_block normalizes code language');
+    expectEqual(codeUpdate?.block?.preview, false, 'update_block code preview state');
+    expectEqual(codeUpdate?.block?.text, '<p>Rendered diagram</p>', 'update_block preserves code text');
+    const codeTextUpdate = await call('update_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      blockId: state.htmlCodeBlockId,
+      text: '<p>Updated diagram</p>',
+    });
+    expectEqual(codeTextUpdate?.block?.language, 'svg', 'update_block preserves omitted code language');
+    expectEqual(codeTextUpdate?.block?.preview, false, 'update_block preserves omitted code preview');
+    await expectCallError('update_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      blockId: state.quoteBlockId,
+      preview: true,
+    }, /'preview' field can only be used with a code block/);
+    await expectCallError('update_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      blockId: state.quoteBlockId,
+      language: 'html',
+    }, /'language' field can only be used with a code block/);
 
     const table = await call('append_block', {
       workspaceId: state.workspaceId,
@@ -611,6 +732,85 @@ async function main() {
       [{ insert: state.tableHeaderText, attributes: { bold: true } }],
       'table plain-text no-op preserves header bold',
     );
+
+    const growingTable = await call('append_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      type: 'table',
+      rows: 2,
+      columns: 2,
+      tableData: [['Header A', 'Header B'], ['Original A', 'Original B']],
+    });
+    const growingTableParams = {
+      workspaceId: state.workspaceId, docId: state.docId, blockId: growingTable.blockId,
+    };
+    await call('update_table_column_widths', { ...growingTableParams, widths: [240, null] });
+    const beforeGrowth = await call('read_doc', { workspaceId: state.workspaceId, docId: state.docId });
+    const originalTable = beforeGrowth.blocks.find(block => block.id === growingTable.blockId);
+    const appendedRows = Array.from({ length: 23 }, (_, index) => [`Added ${index}`, `Value ${index}`]);
+    const appended = await call('add_table_rows', { ...growingTableParams, rows: appendedRows });
+    expectEqual(appended.added, 23, 'add_table_rows appends all rows');
+    expectEqual(appended.blockId, growingTable.blockId, 'add_table_rows returns the table id');
+    expectEqual(appended.index, 2, 'add_table_rows defaults to the end');
+    expectEqual(appended.rowCount, 25, 'add_table_rows grows past 20 rows');
+    expectEqual(appended.columnCount, 2, 'add_table_rows keeps the column count');
+    expectEqual(appended.rowIds.length, 23, 'add_table_rows returns all new ids');
+    expectEqual(new Set(appended.rowIds).size, 23, 'add_table_rows returns unique ids');
+    expectEqual(typeof appended.revision, 'string', 'add_table_rows returns the document revision');
+
+    const middleCellDeltas = [{ insert: 'Middle rich', attributes: { italic: true, color: '#123456' } }];
+    const inserted = await call('add_table_rows', {
+      ...growingTableParams,
+      index: 12,
+      rows: [[middleCellDeltas, 'Middle value'], ['', []]],
+    });
+    expectEqual(inserted.index, 12, 'add_table_rows returns the insertion index');
+    expectEqual(inserted.added, 2, 'add_table_rows inserts both rows');
+    expectEqual(inserted.rowCount, 27, 'add_table_rows returns the final count');
+    expectEqual(inserted.columnCount, 2, 'add_table_rows insertion keeps columns');
+    expectEqual(inserted.rowIds.length, 2, 'add_table_rows returns inserted ids');
+    expectEqual(new Set([...appended.rowIds, ...inserted.rowIds]).size, 25, 'inserted ids are new');
+
+    const expectedRows = [...originalTable.tableData, ...appendedRows];
+    expectedRows.splice(12, 0, ['Middle rich', 'Middle value'], ['', '']);
+    const afterGrowth = await call('read_doc', { workspaceId: state.workspaceId, docId: state.docId });
+    const grownTable = afterGrowth.blocks.find(block => block.id === growingTable.blockId);
+    assert.deepEqual(grownTable.tableData, expectedRows, 'add_table_rows preserves row order and existing cells');
+    assert.deepEqual(grownTable.tableCellDeltas.slice(0, 2), originalTable.tableCellDeltas, 'add_table_rows preserves the header and existing deltas');
+    assert.deepEqual(grownTable.tableCellDeltas[12][0], middleCellDeltas, 'add_table_rows preserves rich-text attributes without header bold');
+    assert.deepEqual(grownTable.tableColumnWidths, originalTable.tableColumnWidths, 'add_table_rows preserves column widths');
+
+    await expectCallError('add_table_rows', { ...growingTableParams, rows: [['valid', 'row'], ['wrong']] }, /row 1.*expected 2 columns/);
+    await expectCallError('add_table_rows', { ...growingTableParams, rows: [['A', 'B']], index: 0 }, /greater than or equal to 1|out of range/);
+    await expectCallError('add_table_rows', { ...growingTableParams, rows: [['A', 'B']], index: 28 }, /out of range/);
+    await expectCallError('add_table_rows', { ...growingTableParams, blockId: state.taskBlockId, rows: [['A', 'B']] }, /only mutates affine:table/);
+    const afterRejectedGrowth = await call('read_doc', { workspaceId: state.workspaceId, docId: state.docId });
+    const unchangedGrowingTable = afterRejectedGrowth.blocks.find(block => block.id === growingTable.blockId);
+    assert.deepEqual(unchangedGrowingTable.tableData, grownTable.tableData, 'rejected add_table_rows calls preserve all rows');
+    assert.deepEqual(unchangedGrowingTable.tableCellDeltas, grownTable.tableCellDeltas, 'rejected add_table_rows calls preserve all cell deltas');
+    assert.deepEqual(unchangedGrowingTable.tableColumnWidths, grownTable.tableColumnWidths, 'rejected add_table_rows calls preserve widths');
+
+    const tableAfterAxisEdit = async () => {
+      const saved = await call('read_doc', {
+        workspaceId: state.workspaceId, docId: state.docId, blockIds: [growingTable.blockId],
+      });
+      return saved.blocks.find(block => block.id === growingTable.blockId);
+    };
+    const insertedColumn = await call('insert_table_column', {
+      ...growingTableParams, index: 1, header: 'Temporary column', width: 280,
+    });
+    expectTruthy(insertedColumn.columnId, 'insert_table_column returns the new column id');
+    const expandedTable = await tableAfterAxisEdit();
+    assert.deepEqual(expandedTable.tableData[0], ['Header A', 'Temporary column', 'Header B']);
+    assert.deepEqual(expandedTable.tableColumnWidths, [240, 280, null]);
+
+    const droppedRow = await call('delete_table_row', { ...growingTableParams, index: 1 });
+    expectTruthy(droppedRow.rowId, 'delete_table_row returns the removed row id');
+    const droppedColumn = await call('delete_table_column', { ...growingTableParams, index: 1 });
+    expectEqual(droppedColumn.columnId, insertedColumn.columnId, 'delete_table_column removes the inserted column');
+    const reducedTable = await tableAfterAxisEdit();
+    assert.deepEqual(reducedTable.tableData, [expectedRows[0], ...expectedRows.slice(2)]);
+    assert.deepEqual(reducedTable.tableColumnWidths, grownTable.tableColumnWidths);
 
     // The warning on an empty table points at update_table_cell, so prove the
     // route it names actually works on a table created with no cell content.
@@ -865,6 +1065,51 @@ async function main() {
     expectEqual(markdown.markdown.includes('`team.AI`'), true, 'export_doc_markdown inline code');
     expectEqual(markdown.markdown.includes('[GitLab](https://gitlab.com)'), true, 'export_doc_markdown link');
     expectEqual(markdown.markdown.includes('\\|'), true, 'export_doc_markdown escaped table pipe');
+
+    const page = { workspaceId: state.workspaceId, docId: state.docId };
+    const callout = await call('append_block', {
+      ...page, type: 'callout', text: 'Original callout body', calloutIcon: state.calloutIcon, calloutColor: 'blue',
+    });
+    state.calloutBlockId = callout.blockId;
+    const calloutBefore = await call('read_doc', { ...page, blockIds: [callout.blockId] });
+    expectEqual(calloutBefore.blocks[0]?.calloutIcon, state.calloutIcon, 'callout initial emoji');
+    expectEqual(calloutBefore.blocks[0]?.calloutColor, 'blue', 'callout initial background');
+    const calloutBodyId = calloutBefore.blocks[0]?.childIds[0];
+    expectTruthy(calloutBodyId, 'callout child paragraph id');
+    const updatedCallout = await call('update_block', {
+      ...page, blockId: callout.blockId, expectedRevision: calloutBefore.revision,
+      text: 'Updated callout body', calloutColor: 'teal',
+    });
+    expectEqual(updatedCallout.previous?.text, 'Original callout body', 'callout previous body');
+    expectEqual(updatedCallout.block?.text, 'Updated callout body', 'callout updated body');
+    const calloutAfter = await call('read_doc', {
+      ...page, blockIds: [callout.blockId, calloutBodyId], view: 'compact',
+    });
+    expectEqual(calloutAfter.revision, updatedCallout.revision, 'callout persisted revision');
+    expectEqual(calloutAfter.blocks[0]?.calloutIcon, state.calloutIcon, 'callout preserves omitted emoji');
+    expectEqual(calloutAfter.blocks[0]?.calloutColor, 'teal', 'callout persisted background');
+    expectEqual(calloutAfter.blocks[1]?.text, 'Updated callout body', 'callout persisted child text');
+
+    // Size and explicit page placement reproduce the image workflow in #590.
+    const uploaded = await call('upload_blob', {
+      workspaceId: state.workspaceId, filename: `alignment-${state.docId}.png`, contentType: 'image/png',
+      encoding: 'base64', content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    });
+    const image = await call('append_block', {
+      ...page, type: 'image', sourceId: uploaded.key, width: 160, height: 160,
+      placement: { afterBlockId: callout.blockId }, textAlign: 'right',
+    });
+    state.alignedImageId = image.blockId;
+    const aligned = await call('update_block', {
+      ...page, blockId: image.blockId, expectedRevision: image.revision, textAlign: 'left',
+    });
+    expectEqual(aligned.previous?.textAlign, 'right', 'initial image alignment');
+    const foundImages = await call('find_blocks', { ...page, flavour: 'affine:image' });
+    expectEqual(foundImages.blocks.find(b => b.id === image.blockId)?.textAlign, 'left', 'found image alignment');
+    const imageAfter = await call('read_doc', { ...page, blockIds: [image.blockId], view: 'compact' });
+    expectEqual(imageAfter.blocks[0]?.textAlign, 'left', 'stored image alignment');
+    expectEqual(imageAfter.blocks[0]?.sourceId, uploaded.key, 'preserved image source');
+    expectEqual(imageAfter.revision, aligned.revision, 'persisted image revision');
 
     state.updatedDate = await readWorkspacePageUpdatedDate(state.workspaceId, state.docId, state.creatorId);
     fs.writeFileSync(STATE_OUTPUT_PATH, JSON.stringify(state, null, 2));

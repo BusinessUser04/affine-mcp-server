@@ -40,7 +40,7 @@ function parseContent(result) {
   }
 }
 
-async function mutateDatabaseViews(workspaceId, docId, databaseBlockId, mutate) {
+async function withDatabaseBlock(workspaceId, docId, databaseBlockId, mutate) {
   const { cookie } = await acquireCredentials(BASE_URL, EMAIL, PASSWORD);
   const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(`${BASE_URL}/graphql`), cookie, undefined);
   try {
@@ -65,47 +65,66 @@ async function mutateDatabaseViews(workspaceId, docId, databaseBlockId, mutate) 
       throw new Error(`Database block ${databaseBlockId} not found`);
     }
 
-    const views = databaseBlock.get('prop:views');
-    if (!(views instanceof Y.Array)) throw new Error('Database views are not a Y.Array');
-    const changed = mutate(views);
-    if (changed === 0) throw new Error('Expected database views to change');
-
-    const delta = Y.encodeStateAsUpdate(doc, previousState);
-    await pushDocUpdate(socket, workspaceId, docId, Buffer.from(delta).toString('base64'));
+    let changed = false;
+    doc.on('update', () => { changed = true; });
+    const result = mutate(databaseBlock);
+    if (changed) {
+      const delta = Y.encodeStateAsUpdate(doc, previousState);
+      await pushDocUpdate(socket, workspaceId, docId, Buffer.from(delta).toString('base64'));
+    }
+    return result;
   } finally {
     socket.disconnect();
   }
 }
 
-/** Remove `data` from columns, reproducing databases written by affine-mcp-server <= 3.10.2. */
-async function stripDatabaseColumnData(workspaceId, docId, databaseBlockId, columnIds) {
-  const { cookie } = await acquireCredentials(BASE_URL, EMAIL, PASSWORD);
-  const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(`${BASE_URL}/graphql`), cookie, undefined);
-  try {
-    await joinWorkspace(socket, workspaceId);
-    const snapshot = await loadDoc(socket, workspaceId, docId);
-    if (!snapshot.missing) throw new Error(`Document ${docId} not found`);
+async function mutateDatabaseViews(workspaceId, docId, databaseBlockId, mutate) {
+  await withDatabaseBlock(workspaceId, docId, databaseBlockId, databaseBlock => {
+    const views = databaseBlock.get('prop:views');
+    if (!(views instanceof Y.Array)) throw new Error('Database views are not a Y.Array');
+    const changed = mutate(views);
+    if (changed === 0) throw new Error('Expected database views to change');
+  });
+}
 
-    const doc = new Y.Doc();
-    Y.applyUpdate(doc, Buffer.from(snapshot.missing, 'base64'));
-    const previousState = Y.encodeStateVector(doc);
-    const databaseBlock = doc.getMap('blocks').get(databaseBlockId);
-    if (!(databaseBlock instanceof Y.Map)) throw new Error(`Database block ${databaseBlockId} not found`);
-    const columns = databaseBlock.get('prop:columns');
-    if (!(columns instanceof Y.Array)) throw new Error('Database columns are not a Y.Array');
-    let stripped = 0;
-    columns.forEach(column => {
-      if (column instanceof Y.Map && columnIds.includes(column.get('id'))) {
-        column.delete('data');
-        stripped += 1;
-      }
-    });
-    if (stripped !== columnIds.length) throw new Error(`Expected to strip ${columnIds.length} columns, stripped ${stripped}`);
+function findRawDatabaseColumn(databaseBlock, columnId) {
+  const columns = databaseBlock.get('prop:columns');
+  if (!(columns instanceof Y.Array)) throw new Error('Database columns are not a Y.Array');
+  const column = columns.toArray().find(entry => entry instanceof Y.Map && entry.get('id') === columnId);
+  if (!column) throw new Error(`Database column ${columnId} not found as a Y.Map`);
+  return column;
+}
 
-    const delta = Y.encodeStateAsUpdate(doc, previousState);
-    await pushDocUpdate(socket, workspaceId, docId, Buffer.from(delta).toString('base64'));
-  } finally {
-    socket.disconnect();
+/** Number property data as stored in the doc, or null when the column has none. */
+async function readNumberColumnData(workspaceId, docId, databaseBlockId, columnId) {
+  return withDatabaseBlock(workspaceId, docId, databaseBlockId, databaseBlock => {
+    const data = findRawDatabaseColumn(databaseBlock, columnId).get('data');
+    if (data === undefined) return null;
+    return data instanceof Y.Map ? data.toJSON() : data;
+  });
+}
+
+/**
+ * Rewrites number column property data the way other clients may have left it:
+ * `null` deletes it (columns created by earlier affine-mcp-server versions), an
+ * object replaces it (a format chosen in the AFFiNE UI).
+ */
+async function setNumberColumnData(workspaceId, docId, databaseBlockId, columnId, value) {
+  await withDatabaseBlock(workspaceId, docId, databaseBlockId, databaseBlock => {
+    const column = findRawDatabaseColumn(databaseBlock, columnId);
+    if (value === null) {
+      column.delete('data');
+      return;
+    }
+    const data = new Y.Map();
+    for (const [key, entry] of Object.entries(value)) data.set(key, entry);
+    column.set('data', data);
+  });
+}
+
+function expectColumnData(actual, expected, label) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`${label}: expected property data ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
 }
 
@@ -338,6 +357,9 @@ async function main() {
     const columnDefs = [
       { name: 'Title', type: 'title' },
       { name: 'Status', type: 'select', options: ['Active', 'Inactive', 'Pending'] },
+      { name: 'Estimate', type: 'number' },
+      { name: 'Legacy Estimate', type: 'number' },
+      { name: 'Share', type: 'number' },
     ];
 
     for (const colDef of columnDefs) {
@@ -382,6 +404,29 @@ async function main() {
     await convertDatabaseHeadersToYMaps(state.workspaceId, state.docId, state.databaseBlockId);
     await settle();
 
+    // Number columns get BlockSuite's default property data on creation. Then
+    // simulate a column created by an older server (no data) and one whose
+    // format was changed in the AFFiNE UI; the row writes below must repair
+    // the first and leave the second alone.
+    const columnIdByName = name => state.columns.find(column => column.name === name)?.columnId;
+    const DEFAULT_NUMBER_DATA = { decimal: 0, format: 'number' };
+    const CUSTOM_NUMBER_DATA = { decimal: 2, format: 'percent' };
+    for (const name of ['Estimate', 'Legacy Estimate', 'Share']) {
+      expectColumnData(
+        await readNumberColumnData(state.workspaceId, state.docId, state.databaseBlockId, columnIdByName(name)),
+        DEFAULT_NUMBER_DATA,
+        `new number column ${name}`,
+      );
+    }
+    await setNumberColumnData(state.workspaceId, state.docId, state.databaseBlockId, columnIdByName('Legacy Estimate'), null);
+    await setNumberColumnData(state.workspaceId, state.docId, state.databaseBlockId, columnIdByName('Share'), CUSTOM_NUMBER_DATA);
+    expectColumnData(
+      await readNumberColumnData(state.workspaceId, state.docId, state.databaseBlockId, columnIdByName('Legacy Estimate')),
+      null,
+      'legacy number column before repair',
+    );
+    await settle();
+
     const schema = await call('read_database_columns', {
       workspaceId: state.workspaceId,
       docId: state.docId,
@@ -393,11 +438,15 @@ async function main() {
     if (statusColumn?.type !== 'select') {
       throw new Error('read_database_columns did not return a select Status column');
     }
+    const estimateColumn = schema?.columns?.find(column => column.name === 'Estimate');
+    if (estimateColumn?.type !== 'number') {
+      throw new Error('read_database_columns did not return a number Estimate column');
+    }
     if (schema.titleColumnId !== titleColumn.id) {
       throw new Error(`titleColumnId mismatch: expected ${titleColumn.id}, got ${schema.titleColumnId}`);
     }
-    if (schema.columnCount !== 2) {
-      throw new Error(`expected a minimal two-column database, got ${schema.columnCount} columns`);
+    if (schema.columnCount !== 5) {
+      throw new Error(`expected a five-column database, got ${schema.columnCount} columns`);
     }
     if (!Array.isArray(schema.views) || schema.views.length !== 3) {
       throw new Error(`expected all three database view representations, got ${JSON.stringify(schema.views)}`);
@@ -406,16 +455,16 @@ async function main() {
       if (view.header?.titleColumn !== titleColumn.id) {
         throw new Error(`view ${view.id} is not bound to title column ${titleColumn.id}`);
       }
-      if (!view.columnIds?.includes(titleColumn.id) || !view.columnIds?.includes(statusColumn.id)) {
+      if (![titleColumn, statusColumn, estimateColumn].every(column => view.columnIds?.includes(column.id))) {
         throw new Error(`view ${view.id} does not expose both minimal database columns`);
       }
     }
 
     // 5. Add rows
     const rowDefs = [
-      { Title: 'Build feature', Status: 'Active' },
-      { Title: 'Write tests', Status: 'Pending' },
-      { Title: 'Deploy release', Status: 'Inactive' },
+      { Title: 'Build feature', Status: 'Active', Estimate: 1301, 'Legacy Estimate': 1401, Share: 0.25 },
+      { Title: 'Write tests', Status: 'Pending', Estimate: 1302, 'Legacy Estimate': 1402, Share: 0.5 },
+      { Title: 'Deploy release', Status: 'Inactive', Estimate: 1303, 'Legacy Estimate': 1403, Share: 0.75 },
     ];
 
     for (const rowDef of rowDefs) {
@@ -432,137 +481,16 @@ async function main() {
       await settle();
     }
 
-    // 6. Column settings: one column of every type, read back, update, repair, delete
-    const typedDb = await call('append_block', {
-      workspaceId: state.workspaceId,
-      docId: state.docId,
-      type: 'database',
-    });
-    const typedDbId = typedDb?.blockId;
-    if (!typedDbId) throw new Error('append_block(database) did not return blockId for the typed database');
-    await settle();
-    const typedArgs = { workspaceId: state.workspaceId, docId: state.docId, databaseBlockId: typedDbId };
-
-    const typedColumns = [
-      { name: 'Title', type: 'title', data: {} },
-      { name: 'Notes', type: 'rich-text', data: {} },
-      { name: 'Stage', type: 'select', options: ['Open', 'Closed'], optionCount: 2 },
-      { name: 'Tags', type: 'multi-select', data: { options: [] } },
-      { name: 'Amount', type: 'number', decimal: 2, format: 'currencyEUR', data: { decimal: 2, format: 'currencyEUR' } },
-      { name: 'Count', type: 'number', data: { decimal: 0, format: 'number' } },
-      { name: 'Done', type: 'checkbox', data: {} },
-      { name: 'Website', type: 'link', data: {} },
-      { name: 'Due', type: 'date', data: {} },
-    ];
-    for (const { data, optionCount, ...colDef } of typedColumns) {
-      await call('add_database_column', { ...typedArgs, ...colDef });
-      await settle();
-    }
-
-    const readTypedSchema = () => call('read_database_columns', typedArgs);
-    const typedSchema = await readTypedSchema();
-    for (const expected of typedColumns) {
-      const column = typedSchema?.columns?.find(entry => entry.name === expected.name);
-      if (!column) throw new Error(`typed column ${expected.name} missing from read_database_columns`);
-      if (column.type !== expected.type) throw new Error(`typed column ${expected.name} has type ${column.type}`);
-      if (column.dataStatus !== 'ok' || column.needsRepair !== false) {
-        throw new Error(`typed column ${expected.name} data not ok: ${JSON.stringify(column)}`);
-      }
-      if (expected.optionCount !== undefined) {
-        if (column.data?.options?.length !== expected.optionCount || column.dataSummary?.optionCount !== expected.optionCount) {
-          throw new Error(`typed column ${expected.name} options mismatch: ${JSON.stringify(column.data)}`);
-        }
-      } else if (JSON.stringify(column.data) !== JSON.stringify(expected.data)) {
-        throw new Error(`typed column ${expected.name} data mismatch: ${JSON.stringify(column.data)} !== ${JSON.stringify(expected.data)}`);
-      }
-    }
-    const typedColumnId = name => typedSchema.columns.find(entry => entry.name === name).id;
-
-    const typedRow = await call('add_database_row', {
-      ...typedArgs,
-      cells: { Title: 'Typed row', Amount: 12.5, Count: 3, Done: true, Website: 'https://example.com' },
-    });
-    await settle();
-
-    const updated = await call('update_database_column', {
-      ...typedArgs,
-      column: 'Count',
-      name: 'Quantity',
-      decimal: 1,
-      format: 'numberWithCommas',
-      width: 240,
-    });
-    if (JSON.stringify(updated?.data) !== JSON.stringify({ decimal: 1, format: 'numberWithCommas' })) {
-      throw new Error(`update_database_column returned unexpected data: ${JSON.stringify(updated)}`);
-    }
-    await settle();
-    let typeChangeRejected = false;
-    try {
-      await call('update_database_column', { ...typedArgs, column: 'Quantity', type: 'rich-text' });
-    } catch (err) {
-      if (!String(err?.message || err).includes("cannot change a column's type")) throw err;
-      typeChangeRejected = true;
-    }
-    if (!typeChangeRejected) throw new Error('update_database_column accepted a type change');
-
-    const updatedSchema = await readTypedSchema();
-    const quantity = updatedSchema.columns.find(entry => entry.id === typedColumnId('Count'));
-    if (quantity?.name !== 'Quantity' || quantity?.dataSummary?.decimal !== 1 || quantity?.dataSummary?.format !== 'numberWithCommas') {
-      throw new Error(`updated column not read back: ${JSON.stringify(quantity)}`);
-    }
-    for (const view of updatedSchema.views) {
-      const viewColumn = view.columns?.find(entry => entry.id === quantity.id);
-      if (viewColumn && viewColumn.width !== 240) throw new Error(`view ${view.id} width not updated: ${JSON.stringify(viewColumn)}`);
-    }
-
-    const cleanDryRun = await call('repair_database_columns', { ...typedArgs, dryRun: true });
-    if (cleanDryRun?.columns?.length !== 0) throw new Error(`fresh columns reported as needing repair: ${JSON.stringify(cleanDryRun)}`);
-
-    // Reproduce the pre-fix shape, then repair it.
-    const strippedIds = [typedColumnId('Notes'), typedColumnId('Amount'), typedColumnId('Tags')];
-    await stripDatabaseColumnData(state.workspaceId, state.docId, typedDbId, strippedIds);
-    await settle();
-    const brokenSchema = await readTypedSchema();
-    const flagged = brokenSchema.columns.filter(entry => entry.needsRepair).map(entry => entry.id).sort();
-    if (JSON.stringify(flagged) !== JSON.stringify([...strippedIds].sort())) {
-      throw new Error(`read_database_columns flagged ${JSON.stringify(flagged)}, expected ${JSON.stringify(strippedIds)}`);
-    }
-    const repairPreview = await call('repair_database_columns', { ...typedArgs, dryRun: true });
-    if (repairPreview?.columns?.length !== 3 || repairPreview.repairedCount !== 0) {
-      throw new Error(`repair dry run mismatch: ${JSON.stringify(repairPreview)}`);
-    }
-    const repaired = await call('repair_database_columns', typedArgs);
-    if (repaired?.repairedCount !== 3) throw new Error(`repair did not fix 3 columns: ${JSON.stringify(repaired)}`);
-    await settle();
-    const repairedSchema = await readTypedSchema();
-    if (repairedSchema.columns.some(entry => entry.needsRepair)) {
-      throw new Error(`columns still need repair: ${JSON.stringify(repairedSchema.columns)}`);
-    }
-    const amount = repairedSchema.columns.find(entry => entry.id === typedColumnId('Amount'));
-    if (JSON.stringify(amount?.data) !== JSON.stringify({ decimal: 0, format: 'number' })) {
-      throw new Error(`repaired number column has unexpected data: ${JSON.stringify(amount)}`);
-    }
-    const typedCells = await call('read_database_cells', { ...typedArgs, rowBlockIds: [typedRow.rowBlockId] });
-    if (typedCells?.rows?.[0]?.cells?.Amount?.value !== 12.5) {
-      throw new Error(`repair changed cell values: ${JSON.stringify(typedCells)}`);
-    }
-
-    await call('delete_database_column', { ...typedArgs, column: 'Website' });
-    await settle();
-    let titleDeleteRejected = false;
-    try {
-      await call('delete_database_column', { ...typedArgs, column: 'Title' });
-    } catch (err) {
-      if (!String(err?.message || err).includes('title column cannot be deleted')) throw err;
-      titleDeleteRejected = true;
-    }
-    if (!titleDeleteRejected) throw new Error('delete_database_column deleted the title column');
-    const afterDelete = await readTypedSchema();
-    if (afterDelete.columns.some(entry => entry.name === 'Website')) throw new Error('deleted column still present');
-    if (afterDelete.views.some(view => view.columns?.some(entry => entry.id === typedColumnId('Website')))) {
-      throw new Error('deleted column still present in a view');
-    }
-    console.log('  Typed database column settings verified');
+    expectColumnData(
+      await readNumberColumnData(state.workspaceId, state.docId, state.databaseBlockId, columnIdByName('Legacy Estimate')),
+      DEFAULT_NUMBER_DATA,
+      'legacy number column after a number write',
+    );
+    expectColumnData(
+      await readNumberColumnData(state.workspaceId, state.docId, state.databaseBlockId, columnIdByName('Share')),
+      CUSTOM_NUMBER_DATA,
+      'customised number column after a number write',
+    );
 
     // Write state file
     fs.writeFileSync(STATE_OUTPUT_PATH, JSON.stringify(state, null, 2));

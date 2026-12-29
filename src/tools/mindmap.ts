@@ -1,10 +1,11 @@
+import { captureDocUpdate } from "../util/docUpdate.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { generateKeyBetween } from "fractional-indexing";
+import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import * as Y from "yjs";
-import { z } from "zod";
+import { z } from "zod/v3";
 import type { GraphQLClient } from "../graphqlClient.js";
-import { text, toolError } from "../util/mcp.js";
+import { text, toolError, ToolFailure } from "../util/mcp.js";
 import { secureRandomInt31, secureRandomString } from "../util/random.js";
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, pushPageDocUpdate, wsUrlFromGraphQLEndpoint } from "../ws.js";
 
@@ -94,24 +95,56 @@ function nodeIn(tree: Tree, id: string): Node {
   return tree.nodes.get(id) ?? fail("nodeId/parentId/beforeId is missing or belongs to another mindmap");
 }
 /** Allocates a native fractional index without changing sibling IDs. */
-function insertionIndex(parent: Node, beforeId?: string, excludeId?: string): string {
+function insertionIndex(tree: Tree, parent: Node, beforeId?: string, excludeId?: string): string {
   const siblings = parent.children.filter(n => n.id !== excludeId);
   const pos = beforeId === undefined ? siblings.length : siblings.findIndex(n => n.id === beforeId);
   if (pos < 0) fail("beforeId must be a different child of the requested parent");
-  return generateKeyBetween(siblings[pos - 1]?.detail.index ?? null, siblings[pos]?.detail.index ?? null);
+  const left = siblings[pos - 1]?.detail.index ?? null;
+  const right = siblings[pos]?.detail.index ?? null;
+  if (left === null || left !== right) return generateKeyBetween(left, right);
+
+  // Concurrent inserts can produce equal indices. Reindex just the tied run
+  // in its current order, leaving a slot for the new or moved node.
+  let start = pos - 1;
+  while (start > 0 && siblings[start - 1].detail.index === left) start--;
+  let end = pos + 1;
+  while (end < siblings.length && siblings[end].detail.index === right) end++;
+  const keys = generateNKeysBetween(
+    siblings[start - 1]?.detail.index ?? null,
+    siblings[end]?.detail.index ?? null,
+    end - start + 1,
+  );
+  for (let i = start; i < end; i++) {
+    const sibling = siblings[i];
+    const index = keys[i < pos ? i - start : i - start + 1];
+    if (index !== sibling.detail.index) tree.details.set(sibling.id, { ...sibling.detail, index });
+  }
+  return keys[pos - start];
 }
 
 // Persist layout as well as topology: remote Yjs changes do not invoke all local
 // editor watchers. Spacing/balance match affine/gfx/mindmap/src/view/layout.ts.
 /** Persists native spacing while preserving the root anchor and collapsed subtrees. */
 function layoutTree(tree: Tree) {
-  /** Measures visible subtree height for native vertical spacing. */
-  const height = (node: Node, children = node.children): number => Math.max(bounds(node.element)[3], node.detail.collapsed || !children.length ? 0 : children.reduce((sum, child) => sum + height(child), 0) + 45 * (children.length - 1));
+  const heights = new Map<Node, number>();
+  function span(children: Node[]): number {
+    if (children.length === 0) return 0;
+    return children.reduce((sum, child) => sum + height(child), 0) + 45 * (children.length - 1);
+  }
+  // Positions change during layout but node heights do not. Measure each
+  // visible subtree once so deep branches do not repeatedly parse bounds.
+  function height(node: Node): number {
+    const cached = heights.get(node);
+    if (cached !== undefined) return cached;
+    const measured = Math.max(bounds(node.element)[3], node.detail.collapsed ? 0 : span(node.children));
+    heights.set(node, measured);
+    return measured;
+  }
   /** Positions one side of a branch recursively without moving its anchor. */
   const place = (node: Node, children: Node[], right: boolean, first: boolean) => {
     if (node.detail.collapsed) return;
     const [x, y, w, h] = bounds(node.element);
-    const treeHeight = height(node, children);
+    const treeHeight = first ? Math.max(h, span(children)) : height(node);
     let cursor = y + (h - treeHeight) / 2;
     if (h >= treeHeight && children.length) cursor += (h - bounds(children[0].element)[3]) / 2;
     for (const child of children) {
@@ -197,6 +230,17 @@ function mapLock(values: Values, mindmapId: string) {
   return { lockedBySelf, lockedByAncestor, locked: lockedBySelf || lockedByAncestor };
 }
 
+/**
+ * Removes a native mindmap and every node shape it owns; returns the removed IDs.
+ * Pre: `mindmapId` passes native validation. Post: no removed ID remains in `values`.
+ * Nodes are plain shapes, so deleting only the mindmap element would orphan them.
+ */
+export function deleteNativeMindmap(values: Values, mindmapId: string): string[] {
+  const ids = [mindmapId, ...readTree(values, mindmapId).nodes.keys()];
+  for (const id of ids) values.delete(id);
+  return ids;
+}
+
 /** Creates a uniquely identified shape while preserving literal label text. */
 function addShape(values: Values, helpers: MindmapHelpers, label: string) {
   const built = helpers.buildSurfaceElementData("shape", helpers.nextSurfaceElementIndex(values), { text: label });
@@ -207,22 +251,87 @@ function addShape(values: Values, helpers: MindmapHelpers, label: string) {
   return built.elementId;
 }
 
-/** Returns a validated, serializable hierarchy with geometry and effective locks. */
-export function readNativeMindmap(values: Values, mindmapId: string) {
+/** Returns a validated hierarchy, optionally limiting output to one depth-first page. */
+export function readNativeMindmap(values: Values, mindmapId: string, page?: { offset?: number; limit?: number }) {
   const tree = readTree(values, mindmapId);
   const lock = mapLock(values, mindmapId);
+  const lockedNodes = new Set<string>();
+  for (const node of tree.nodes.values()) {
+    if (selfLocked(node.element)) lockedNodes.add(node.id);
+  }
+
+  let selected: Iterable<Node> = tree.nodes.values();
+  let pagination: { offset: number; limit: number; hasMore: boolean; nextOffset: number | null } | undefined;
+  if (page) {
+    const { offset = 0, limit = 100 } = page;
+    const ordered: Node[] = [];
+    function visit(node: Node) {
+      ordered.push(node);
+      node.children.forEach(visit);
+    }
+    visit(tree.root);
+    const nodes = ordered.slice(offset, offset + limit);
+    selected = nodes;
+    const hasMore = offset + nodes.length < tree.nodes.size;
+    pagination = { offset, limit, hasMore, nextOffset: hasMore ? offset + nodes.length : null };
+  }
+
   return {
     mindmapId, rootId: tree.root.id, layout: Object.keys(MINDMAP_LAYOUTS).find(k => MINDMAP_LAYOUTS[k as keyof typeof MINDMAP_LAYOUTS] === tree.map.get("layoutType")),
     layoutType: tree.map.get("layoutType"), style: tree.map.get("style") ?? 1, nodeCount: tree.nodes.size,
     ...lock,
-    nodes: [...tree.nodes.values()].map(n => ({ nodeId: n.id, parentId: n.detail.parent ?? null, index: n.detail.index, collapsed: n.detail.collapsed ?? false, text: n.element.get("text").toString(), lockedBySelf: selfLocked(n.element), locked: selfLocked(n.element) || lock.locked, xywh: n.element.get("xywh"), children: n.children.map(c => c.id) })),
+    nodes: Array.from(selected, node => ({
+      nodeId: node.id, parentId: node.detail.parent ?? null, index: node.detail.index,
+      collapsed: node.detail.collapsed ?? false, text: node.element.get("text").toString(),
+      lockedBySelf: lockedNodes.has(node.id), locked: lockedNodes.has(node.id) || lock.locked,
+      xywh: node.element.get("xywh"), children: node.children.map(child => child.id),
+    })),
     supportedLayouts: Object.keys(MINDMAP_LAYOUTS),
+    ...pagination,
   };
+}
+
+/**
+ * Builds a root plus a nested outline in one request-local mutation.
+ * Pre: outline is well-formed and fits MAX_NODES/MAX_DEPTH, checked before any write.
+ * Post: the stored map holds exactly 1 + outline node count nodes.
+ */
+function createWithOutline(values: Values, p: Record<string, any>, helpers: MindmapHelpers): ReturnType<typeof readNativeMindmap> & { nodeId?: string } {
+  const outline = MindmapOutline.parse(p.children);
+  // The schema checks the full outline before native elements are touched.
+  let count = 0;
+  const pending = [...outline];
+  while (pending.length) {
+    const node = pending.pop()!;
+    count++;
+    if (node.children) pending.push(...node.children);
+  }
+  const root = mutateNativeMindmap(values, "create", { ...p, children: undefined }, helpers);
+  const tree = readTree(values, root.mindmapId);
+  // Every node belongs to this newly created, unlocked map. Attach the validated
+  // outline first so styling/layout do not rewrite the growing tree per child.
+  const attach = (parent: Node, children: Outline[]) => children.forEach(child => {
+    const detail = { index: generateKeyBetween(parent.children.at(-1)?.detail.index ?? null, null), parent: parent.id };
+    const id = addShape(values, helpers, child.text);
+    tree.details.set(id, detail);
+    const node = { id, detail, element: values.get(id), children: [] } as Node;
+    tree.nodes.set(id, node);
+    parent.children.push(node); // Later siblings allocate after this child.
+    attach(node, child.children ?? []);
+  });
+  attach(tree.root, outline);
+  const complete = readTree(values, root.mindmapId);
+  styleTree(complete);
+  layoutTree(complete);
+  const result = { ...readNativeMindmap(values, root.mindmapId), nodeId: root.nodeId };
+  if (result.nodeCount !== 1 + count) fail("Outline node count mismatch");
+  return result;
 }
 
 type Operation = "create" | "add" | "update" | "reparent" | "layout" | "style" | "lock";
 /** Mutates a request-local document; callers persist its delta only after success. */
-export function mutateNativeMindmap(values: Values, operation: Operation, p: Record<string, any>, helpers: MindmapHelpers) {
+export function mutateNativeMindmap(values: Values, operation: Operation, p: Record<string, any>, helpers: MindmapHelpers): ReturnType<typeof readNativeMindmap> & { nodeId?: string } {
+  if (operation === "create" && p.children !== undefined) return createWithOutline(values, p, helpers);
   let mindmapId = p.mindmapId as string;
   let nodeId: string | undefined;
   // All mutations run on the request-local doc. No delta is pushed on failure.
@@ -252,7 +361,7 @@ export function mutateNativeMindmap(values: Values, operation: Operation, p: Rec
       Label.parse(p.text);
       if (tree.nodes.size >= MAX_NODES) fail("Native mindmap exceeds maximum node count 500");
       const parent = nodeIn(tree, p.parentId);
-      const index = insertionIndex(parent, p.beforeId);
+      const index = insertionIndex(tree, parent, p.beforeId);
       nodeId = addShape(values, helpers, p.text);
       tree.details.set(nodeId, { index, parent: parent.id });
     } else if (operation === "update") {
@@ -274,7 +383,7 @@ export function mutateNativeMindmap(values: Values, operation: Operation, p: Rec
         if (current.id === node.id) fail("Cannot reparent a node to itself or its descendant (cycle)");
         current = current.detail.parent ? tree.nodes.get(current.detail.parent) : undefined;
       }
-      const index = insertionIndex(parent, p.beforeId, node.id);
+      const index = insertionIndex(tree, parent, p.beforeId, node.id);
       tree.details.set(node.id, { ...node.detail, parent: parent.id, index });
     } else if (operation === "style") {
       tree.map.set("style", Style.parse(p.style));
@@ -289,10 +398,43 @@ export function mutateNativeMindmap(values: Values, operation: Operation, p: Rec
   return { ...readNativeMindmap(values, mindmapId), ...(nodeId ? { nodeId } : {}) };
 }
 
+/** Outline accepted by `create_mindmap`: a label plus optional nested children. */
+export type Outline = { text: string; children?: Outline[] };
+const OutlineNode: z.ZodType<Outline> = z.lazy(() => z.object({ text: Label, children: z.array(OutlineNode).optional() }));
+
+/** Apply total size limits before Zod descends through the recursive schema. */
+const MindmapOutline = z.preprocess((input, context) => {
+  if (!Array.isArray(input)) return input;
+  const pending: Array<{ nodes: unknown[]; depth: number }> = [{ nodes: input, depth: 1 }];
+  let remaining = MAX_NODES - 1;
+  while (pending.length) {
+    const { nodes, depth } = pending.pop()!;
+    const message = nodes.length > remaining ? "Native mindmap exceeds maximum node count 500"
+      : nodes.length > 0 && depth >= MAX_DEPTH ? "Native mindmap exceeds maximum depth 64" : null;
+    if (message) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message, fatal: true });
+      return z.NEVER;
+    }
+    remaining -= nodes.length;
+    for (const node of nodes) {
+      const children = node && typeof node === "object" && Object.hasOwn(node, "children")
+        ? (node as { children: unknown }).children : null;
+      if (Array.isArray(children)) pending.push({ nodes: children, depth: depth + 1 });
+    }
+  }
+  return input;
+}, z.array(OutlineNode).max(MAX_NODES - 1));
+
+/** Drops the node list from a response so large maps stay cheap to return. */
+export function compactMindmap<T extends { nodes: unknown[] }>(result: T): T & { compact: true } {
+  return { ...result, nodes: [], compact: true };
+}
+
 /** Registers native mindmap tools with per-request Yjs documents and socket cleanup. */
 export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defaults: { workspaceId?: string }, helpers: MindmapHelpers) {
   const base = { workspaceId: z.string().min(1).optional(), docId: Id };
   const target = { ...base, mindmapId: Id };
+  const compact = { compact: z.boolean().optional().describe("Return nodeCount and ids but an empty `nodes` list. Use for large maps; read the hierarchy with get_mindmap.") };
   /** Loads and validates one document, persists successful mutations, and releases resources. */
   const run = (operation: Operation | "get") => async (p: Record<string, any>): Promise<CallToolResult> => {
     const workspaceId = p.workspaceId || defaults.workspaceId;
@@ -308,50 +450,56 @@ export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defa
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       const blocks = doc.getMap("blocks");
       if (![...blocks.values()].some(b => b instanceof Y.Map && b.get("sys:flavour") === "affine:page")) fail("Document has no page root");
-      const previous = Y.encodeStateVector(doc);
+      const pendingUpdate = captureDocUpdate(doc);
       const ctx = helpers.getSurfaceElementsValueMap(blocks, { create: operation === "create" });
       if (!ctx) fail("Document has no native surface");
       let result: ReturnType<typeof readNativeMindmap> & { nodeId?: string };
-      if (operation === "get") result = readNativeMindmap(ctx.value, p.mindmapId);
-      else {
+      if (operation === "get") {
+        const page = p.offset === undefined && p.limit === undefined ? undefined : { offset: p.offset, limit: p.limit };
+        result = readNativeMindmap(ctx.value, p.mindmapId, page);
+      } else {
         result = mutateNativeMindmap(ctx.value, operation, p, helpers);
-        const delta = Y.encodeStateAsUpdate(doc, previous);
+        const delta = pendingUpdate.finish();
         await pushPageDocUpdate(socket, workspaceId, p.docId, Buffer.from(delta).toString("base64"));
       }
-      return text({ ok: true, workspaceId, docId: p.docId, surfaceBlockId: ctx.surfaceId, ...result }) as CallToolResult;
+      return text({ ok: true, workspaceId, docId: p.docId, surfaceBlockId: ctx.surfaceId, ...(p.compact ? compactMindmap(result) : result) }) as CallToolResult;
     } catch (error) {
-      return toolError(error, { code: "mindmap_operation_failed" }) as CallToolResult;
+      return toolError(error, { code: error instanceof ToolFailure ? error.code : "mindmap_operation_failed" }) as CallToolResult;
     } finally { socket?.disconnect(); doc.destroy(); }
   };
   server.registerTool("create_mindmap", {
     title: "Create Native Mindmap",
-    description: "Create a native AFFiNE mindmap with one root shape in an existing document. Returns mindmapId/rootId for add_mindmap_node. Only right/left/balance are supported; down/up are unsupported by BlockSuite. Does not create a document or sidebar link.",
-    inputSchema: { ...base, text: Label, layout: Direction.optional(), style: Style.optional(), x: Coordinate.optional(), y: Coordinate.optional() },
+    description: "Create a native AFFiNE mindmap with one root shape in an existing document. Returns mindmapId/rootId for add_mindmap_node. Only right/left/balance are supported; down/up are unsupported by BlockSuite. Does not create a document or sidebar link. Rendering of native mindmaps depends on the AFFiNE client version; if nodes do not appear, rebuild the diagram with add_surface_element (shapes + connectors).",
+    inputSchema: { ...base, ...compact, text: Label, layout: Direction.optional(), style: Style.optional(), x: Coordinate.optional(), y: Coordinate.optional(), children: MindmapOutline.optional().describe("Optional nested outline [{text, children?}] built under the root in the same call; max 500 nodes in total.") },
   }, run("create"));
   server.registerTool("get_mindmap", {
     title: "Get Native Mindmap",
-    description: "Read and validate native mindmap hierarchy, ordered child IDs, text, collapsed state, geometry, and supported directions. Discover mindmapId via get_edgeless_canvas.",
-    inputSchema: target,
+    description: "Read native mindmap hierarchy, labels, collapsed state and bounds. Pass offset or limit to page through nodes in depth-first order starting at the root; nextOffset continues the page. Discover mindmapId via get_edgeless_canvas.",
+    inputSchema: {
+      ...target,
+      offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe("Zero-based node offset. Defaults to 0 for paged reads."),
+      limit: z.number().int().min(1).max(MAX_NODES).optional().describe("Maximum nodes to return. Defaults to 100 when offset is provided. Omit both arguments for the full legacy response."),
+    },
   }, run("get"));
   server.registerTool("add_mindmap_node", {
     title: "Add Native Mindmap Node",
     description: "Add one native child shape to parentId inside mindmapId. beforeId optionally inserts before a sibling; otherwise append. Returns nodeId. Persists hierarchy and layout together. Maximum 500 nodes, depth 64; shape nodes only.",
-    inputSchema: { ...target, parentId: Id, text: Label, beforeId: Id.optional() },
+    inputSchema: { ...target, ...compact, parentId: Id, text: Label, beforeId: Id.optional() },
   }, run("add"));
   server.registerTool("update_mindmap_node", {
     title: "Update Native Mindmap Node",
     description: "Replace a native node's text and/or set collapsed. Keeps node IDs and hierarchy. Recalculates geometry; the editor may refine text dimensions when opened.",
-    inputSchema: { ...target, nodeId: Id, text: Label.optional(), collapsed: z.boolean().optional() },
+    inputSchema: { ...target, ...compact, nodeId: Id, text: Label.optional(), collapsed: z.boolean().optional() },
   }, run("update"));
   server.registerTool("reparent_mindmap_node", {
     title: "Reparent Native Mindmap Node",
     description: "Move a node with all descendants to a parent in the SAME native mindmap; beforeId optionally reorders siblings. Rejects root moves, cycles, missing/foreign IDs. Preserve collapsed state. One shared MCP server serializes workspace mutations; independent servers and native editors have no compare-and-swap protection.",
-    inputSchema: { ...target, nodeId: Id, parentId: Id, beforeId: Id.optional() },
+    inputSchema: { ...target, ...compact, nodeId: Id, parentId: Id, beforeId: Id.optional() },
   }, run("reparent"));
   server.registerTool("set_mindmap_style", {
     title: "Set Native Mindmap Style",
     description: "Switch native style ONE=1, TWO=2, THREE=3, FOUR=4. Persists the preset on all nodes, sizes and layout; native connectors follow style. Keeps IDs, hierarchy, collapsed state and root anchor. Rejects locked maps/nodes.",
-    inputSchema: { ...target, style: Style },
+    inputSchema: { ...target, ...compact, style: Style },
   }, run("style"));
   server.registerTool("set_mindmap_lock", {
     title: "Set Native Mindmap Lock",
@@ -361,6 +509,6 @@ export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defa
   server.registerTool("set_mindmap_layout", {
     title: "Set Native Mindmap Layout",
     description: "Set right, left, or balance and persist native node positions. Root stays anchored; collapsed flags remain unchanged. BlockSuite does not support down/up. This is a native mindmap, with editor-derived connectors.",
-    inputSchema: { ...target, layout: Direction },
+    inputSchema: { ...target, ...compact, layout: Direction },
   }, run("layout"));
 }

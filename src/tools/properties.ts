@@ -1,4 +1,6 @@
-import { z } from "zod";
+import { applySnapshot, checkSnapshot, incompleteSnapshot, recoverPropertyDependencies } from "../propertySnapshot.js";
+import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
+import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween } from "fractional-indexing";
 import * as Y from "yjs";
@@ -13,7 +15,6 @@ import {
   loadDoc,
   pushDocUpdate,
 } from "../ws.js";
-import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 
 /**
  * Doc custom properties live in dedicated Yjs sub-docs synced by guid, NOT in
@@ -68,6 +69,7 @@ function generatePropertyId(): string {
 }
 
 type PropertyDefinition = {
+  key: string;
   id: string;
   name: string | null;
   type: string;
@@ -92,6 +94,7 @@ function readPropertyDefinitions(doc: Y.Doc): PropertyDefinition[] {
     if (Object.keys(data).length === 0) continue;
     const type = typeof data.type === "string" ? data.type : "unknown";
     defs.push({
+      key,
       id: typeof data.id === "string" ? data.id : key,
       name: typeof data.name === "string" ? data.name : null,
       type,
@@ -100,7 +103,11 @@ function readPropertyDefinitions(doc: Y.Doc): PropertyDefinition[] {
       show: typeof data.show === "string" ? data.show : null,
     });
   }
-  defs.sort((a, b) => (a.index || "").localeCompare(b.index || ""));
+  defs.sort((a, b) => {
+    const left = a.index ?? "";
+    const right = b.index ?? "";
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
   return defs;
 }
 
@@ -145,7 +152,10 @@ function encodeValue(type: SupportedType, value: unknown): string {
       throw new Error(`checkbox property requires true or false, got ${JSON.stringify(value)}`);
     }
     case "number": {
-      const n = typeof value === "number" ? value : Number(String(value).trim());
+      const input = typeof value === "string" ? value.trim() : value;
+      const n = typeof input === "number" || (typeof input === "string" && input.length > 0)
+        ? Number(input)
+        : NaN;
       if (!Number.isFinite(n)) {
         throw new Error(`number property requires a numeric value, got ${JSON.stringify(value)}`);
       }
@@ -175,6 +185,7 @@ function decodeValue(type: string, raw: unknown): unknown {
     case "checkbox":
       return raw === "true" || raw === true;
     case "number": {
+      if (typeof raw === "string" && !raw.trim()) return raw;
       const n = Number(raw);
       return Number.isFinite(n) ? n : raw;
     }
@@ -186,9 +197,10 @@ function decodeValue(type: string, raw: unknown): unknown {
 /** Decode one storage namespace without mixing native and legacy records. */
 function propertyListing(infoDoc: Y.Doc, propsDoc: Y.Doc, docId: string) {
   const defs = readPropertyDefinitions(infoDoc);
-  const record = propsDoc.share.has(docId)
+  const storedRecord = propsDoc.share.has(docId)
     ? (propsDoc.getMap(docId).toJSON() as Record<string, unknown>)
     : {};
+  const record = storedRecord[DELETED_FLAG] === true ? {} : storedRecord;
 
   const byId = new Map(defs.map((d) => [d.id, d]));
   const properties = defs.map((def) => {
@@ -208,7 +220,20 @@ function propertyListing(infoDoc: Y.Doc, propsDoc: Y.Doc, docId: string) {
     .map((k) => k.slice(CUSTOM_PREFIX.length))
     .filter((id) => !byId.has(id))
     .map((id) => ({ propertyId: id, value: record[CUSTOM_PREFIX + id] }));
-  return { definitions: defs, properties, orphanValues: orphans };
+  return { definitions: defs.map(({ key: _key, ...definition }) => definition), properties, orphanValues: orphans };
+}
+
+/** Validate the row identity before changing any native property on it. */
+function existingPropertyRecordId(record: Y.Map<unknown>, docId: string): unknown {
+  const id = record.get("id");
+  if (id !== null && id !== undefined && id !== docId
+    && !(typeof id === "string" && !id.trim())) {
+    throw new Error(`Document ${docId} has a conflicting id property; it was preserved.`);
+  }
+  if (record.get(DELETED_FLAG) === true) {
+    throw new Error(`Document ${docId} has a deleted properties record; it was preserved.`);
+  }
+  return id;
 }
 
 /** Register document custom-property and native journal tools on the MCP server. */
@@ -233,48 +258,81 @@ export function registerPropertyTools(
     return id;
   }
 
-  /** Load a WorkspaceDB sub-doc by guid and return it with its pre-mutation state vector. */
+  /** Load a WorkspaceDB sub-doc by guid and return it with its local-transaction capture. */
   async function loadSubdoc(
     socket: any,
     workspaceId: string,
-    guid: string
-  ): Promise<{ doc: Y.Doc; prevSV: Uint8Array; existed: boolean }> {
+    guid: string,
+    options: { fillFromUnscoped?: string } = {}
+  ): Promise<{ doc: Y.Doc; pendingUpdate: DocUpdateCapture; existed: boolean }> {
     const snapshot = await loadDoc(socket, workspaceId, guid);
     const doc = new Y.Doc();
     try {
       let existed = false;
+      if (snapshot.notFound && snapshot.missing) throw incompleteSnapshot(guid);
       if (snapshot.missing) {
-        Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+        applySnapshot(doc, guid, snapshot.missing);
+        if (options.fillFromUnscoped && (doc.store.pendingStructs || doc.store.pendingDs)) {
+          const unscoped = await loadDoc(socket, workspaceId, options.fillFromUnscoped).catch(() => undefined);
+          if (unscoped?.missing && !unscoped.notFound) recoverPropertyDependencies(doc, guid, unscoped.missing);
+        }
+        checkSnapshot(doc, guid);
         existed = true;
       }
-      return { doc, prevSV: Y.encodeStateVector(doc), existed };
+      return { doc, pendingUpdate: captureDocUpdate(doc), existed };
     } catch (error) {
-      disposeSnapshotDoc(doc);
+      doc.destroy();
       throw error;
     }
   }
 
-  /** Push only the delta accumulated since `prevSV` back to the sync gateway. */
+  /** Push only the captured local transactions back to the sync gateway. */
   async function pushSubdoc(
     socket: any,
     workspaceId: string,
     guid: string,
-    doc: Y.Doc,
-    prevSV: Uint8Array
+    pendingUpdate: DocUpdateCapture,
+    confirm: (observed: Y.Doc) => boolean,
+    failure: ToolFailure,
   ) {
-    const delta = Y.encodeStateAsUpdate(doc, prevSV);
-    await pushDocUpdate(socket, workspaceId, guid, Buffer.from(delta).toString("base64"));
+    const delta = pendingUpdate.finish();
+    try {
+      await pushDocUpdate(socket, workspaceId, guid, Buffer.from(delta).toString("base64"));
+    } catch {
+      // Reconcile the intended state after an uncertain ACK without replaying the update.
+    }
+    let observed: Y.Doc | undefined;
+    try {
+      const snapshot = await loadSubdoc(socket, workspaceId, guid);
+      observed = snapshot.doc;
+      if (snapshot.existed && confirm(observed)) return;
+    } catch {
+      // An unavailable read cannot confirm the write.
+    } finally {
+      observed?.destroy();
+    }
+    throw failure;
+  }
+
+  function propertyWriteFailure(entityId: string) {
+    return new ToolFailure(
+      "The document property write could not be verified.",
+      "doc_property_write_unconfirmed",
+      `Inspect the property or document ${entityId} in AFFiNE before retrying.`,
+    );
   }
 
   /** Throw if the workspace root or the docId is not found in workspace metadata. */
   async function assertDocExists(socket: any, workspaceId: string, docId: string, requireActive = false) {
     const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    if (snapshot.notFound && snapshot.missing) throw incompleteSnapshot("workspace root");
     if (!snapshot.missing) {
       throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
     }
     const wsDoc = new Y.Doc();
     try {
-      Y.applyUpdate(wsDoc, Buffer.from(snapshot.missing, "base64"));
+      applySnapshot(wsDoc, "workspace root", snapshot.missing);
+      checkSnapshot(wsDoc, "workspace root");
       const pages = wsDoc.getMap("meta").get("pages");
       const page = pages instanceof Y.Array
         ? pages.toArray().find((p: unknown) => p instanceof Y.Map && p.get("id") === docId)
@@ -296,7 +354,7 @@ export function registerPropertyTools(
         }
       }
     } finally {
-      disposeSnapshotDoc(wsDoc);
+      wsDoc.destroy();
     }
   }
 
@@ -318,14 +376,7 @@ export function registerPropertyTools(
       }
 
       const record = propsDoc.getMap(parsed.docId);
-      const existingId = record.get("id");
-      if (existingId !== null && existingId !== undefined && existingId !== parsed.docId
-        && !(typeof existingId === "string" && !existingId.trim())) {
-        throw new Error(`Document ${parsed.docId} has a conflicting id property; it was preserved.`);
-      }
-      if (record.get(DELETED_FLAG) === true) {
-        throw new Error(`Document ${parsed.docId} has a deleted properties record; it was preserved.`);
-      }
+      const existingId = existingPropertyRecordId(record, parsed.docId);
       const updated = date === null
         ? record.has("journal")
         : record.get("journal") !== date || existingId !== parsed.docId;
@@ -339,35 +390,20 @@ export function registerPropertyTools(
           if (record.get("journal") !== date) record.set("journal", date);
         }
       });
-      try {
-        await pushSubdoc(socket, workspaceId, guid, propsDoc, loaded.prevSV);
-      } catch (writeError) {
-        let confirmedDoc: Y.Doc | undefined;
-        let confirmed = false;
-        try {
-          confirmedDoc = (await loadSubdoc(socket, workspaceId, guid)).doc;
-          if (confirmedDoc.share.has(parsed.docId)) {
-            const confirmedRecord = confirmedDoc.getMap(parsed.docId);
-            confirmed = confirmedRecord.get(DELETED_FLAG) !== true
-              && confirmedRecord.get("id") === (date === null ? existingId : parsed.docId)
-              && (date === null ? !confirmedRecord.has("journal") : confirmedRecord.get("journal") === date);
-          }
-        } catch {
-          // An unreadable snapshot cannot confirm a potentially persisted write.
-        } finally {
-          if (confirmedDoc) disposeSnapshotDoc(confirmedDoc);
-        }
-        if (!confirmed) {
-          throw new ToolFailure(
-            `Document journal write could not be confirmed: ${writeError instanceof Error ? writeError.message : String(writeError)}`,
-            "doc_journal_write_failed",
-            `Inspect document ${parsed.docId} in AFFiNE before retrying; the failed write may have persisted.`,
-          );
-        }
-      }
+      await pushSubdoc(socket, workspaceId, guid, loaded.pendingUpdate, confirmedDoc => {
+        if (!confirmedDoc.share.has(parsed.docId)) return false;
+        const confirmed = confirmedDoc.getMap(parsed.docId);
+        return confirmed.get(DELETED_FLAG) !== true
+          && confirmed.get("id") === (date === null ? existingId : parsed.docId)
+          && (date === null ? !confirmed.has("journal") : confirmed.get("journal") === date);
+      }, new ToolFailure(
+        "Document journal write could not be confirmed.",
+        "doc_journal_write_failed",
+        `Inspect document ${parsed.docId} in AFFiNE before retrying; the write may have persisted.`,
+      ));
       return text({ workspaceId, docId: parsed.docId, date, updated });
     } finally {
-      if (propsDoc) disposeSnapshotDoc(propsDoc);
+      propsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -394,26 +430,38 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let infoDoc: Y.Doc | undefined;
+    let propsDoc: Y.Doc | undefined;
+    let legacyInfo: Y.Doc | undefined;
+    let legacyProps: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       await assertDocExists(socket, workspaceId, parsed.docId);
 
-      const { doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
-      const { doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      ({ doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId)));
+      ({ doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), {
+        fillFromUnscoped: "db$docProperties",
+      }));
       const native = propertyListing(infoDoc, propsDoc, parsed.docId);
-      let legacy;
       if (parsed.includeLegacy) {
-        const { doc: legacyInfo } = await loadSubdoc(socket, workspaceId, "db$docCustomPropertyInfo");
-        const { doc: legacyProps } = await loadSubdoc(socket, workspaceId, "db$docProperties");
-        legacy = propertyListing(legacyInfo, legacyProps, parsed.docId);
+        try {
+          ({ doc: legacyInfo } = await loadSubdoc(socket, workspaceId, "db$docCustomPropertyInfo"));
+          ({ doc: legacyProps } = await loadSubdoc(socket, workspaceId, "db$docProperties"));
+        } catch (error) {
+          // Some servers deny the old unscoped IDs. Keep the scoped result
+          // and report that legacy data could not be inspected.
+          if (!(error instanceof Error) || !(error.name === "DOC_ACTION_DENIED"
+            || (error as { code?: unknown }).code === "DOC_ACTION_DENIED")) throw error;
+          return text({ workspaceId, docId: parsed.docId, ...native, legacyUnavailable: true });
+        }
+        return text({ workspaceId, docId: parsed.docId, ...native, legacy: propertyListing(legacyInfo, legacyProps, parsed.docId) });
       }
-      return text({
-        workspaceId,
-        docId: parsed.docId,
-        ...native,
-        ...(legacy ? { legacy } : {}),
-      });
+      return text({ workspaceId, docId: parsed.docId, ...native });
     } finally {
+      legacyProps?.destroy();
+      legacyInfo?.destroy();
+      propsDoc?.destroy();
+      infoDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -448,9 +496,11 @@ export function registerPropertyTools(
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let infoDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
-      const { doc, prevSV } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      infoDoc = doc;
       const defs = readPropertyDefinitions(doc);
 
       const id = generatePropertyId();
@@ -463,7 +513,11 @@ export function registerPropertyTools(
       record.set("index", index);
       if (parsed.icon) record.set("icon", parsed.icon);
 
-      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), doc, prevSV);
+      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), pendingUpdate, observed => {
+        return readPropertyDefinitions(observed).some(def =>
+          def.id === id && def.name === name && def.type === parsed.type && def.index === index
+          && def.icon === (parsed.icon || null));
+      }, propertyWriteFailure(id));
 
       return text({
         workspaceId,
@@ -474,6 +528,7 @@ export function registerPropertyTools(
         created: true,
       });
     } finally {
+      infoDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -504,22 +559,26 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let infoDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
-      const { doc, prevSV } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      infoDoc = doc;
       const defs = readPropertyDefinitions(doc);
       const def = resolveDefinition(defs, parsed.property);
       if (!def) {
         throw new Error(`No custom property matches "${parsed.property}" in workspace ${workspaceId}`);
       }
       // Mirror AFFiNE: keep the record for legacy override, flag it deleted.
-      const record = doc.getMap(def.id);
+      const record = doc.getMap(def.key);
       record.set("isDeleted", true);
 
-      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), doc, prevSV);
+      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), pendingUpdate, observed =>
+        observed.share.has(def.key) && observed.getMap(def.key).get("isDeleted") === true, propertyWriteFailure(def.id));
 
       return text({ workspaceId, propertyId: def.id, name: def.name, deleted: true });
     } finally {
+      infoDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -550,11 +609,14 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let definitionsDoc: Y.Doc | undefined;
+    let propertyDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       await assertDocExists(socket, workspaceId, parsed.docId);
 
       const { doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      definitionsDoc = infoDoc;
       const defs = readPropertyDefinitions(infoDoc);
       const def = resolveDefinition(defs, parsed.property);
       if (!def) {
@@ -569,12 +631,21 @@ export function registerPropertyTools(
       }
       const encoded = encodeValue(def.type as SupportedType, parsed.value);
 
-      const { doc, prevSV } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      propertyDoc = doc;
       const record = doc.getMap(parsed.docId);
-      record.set("id", parsed.docId); // ORM keyField, required by find/observe
-      record.set(CUSTOM_PREFIX + def.id, encoded);
-
-      await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), doc, prevSV);
+      const key = CUSTOM_PREFIX + def.id;
+      const existingId = existingPropertyRecordId(record, parsed.docId);
+      const updated = existingId !== parsed.docId || record.get(key) !== encoded;
+      if (updated) {
+        if (existingId !== parsed.docId) record.set("id", parsed.docId);
+        if (record.get(key) !== encoded) record.set(key, encoded);
+        await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), pendingUpdate, observed => {
+          if (!observed.share.has(parsed.docId)) return false;
+          const candidate = observed.getMap(parsed.docId);
+          return existingPropertyRecordId(candidate, parsed.docId) === parsed.docId && candidate.get(key) === encoded;
+        }, propertyWriteFailure(parsed.docId));
+      }
 
       return text({
         workspaceId,
@@ -584,9 +655,11 @@ export function registerPropertyTools(
         type: def.type,
         value: decodeValue(def.type, encoded),
         stored: encoded,
-        updated: true,
+        updated,
       });
     } finally {
+      propertyDoc?.destroy();
+      definitionsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -620,32 +693,44 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let definitionsDoc: Y.Doc | undefined;
+    let propertyDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       await assertDocExists(socket, workspaceId, parsed.docId);
 
       const { doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      definitionsDoc = infoDoc;
       const defs = readPropertyDefinitions(infoDoc);
       const def = resolveDefinition(defs, parsed.property);
       // Allow clearing by raw id even if the definition was already deleted.
       const propertyId = def?.id ?? parsed.property;
 
-      const { doc, prevSV } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      propertyDoc = doc;
       let cleared = false;
+      const key = CUSTOM_PREFIX + propertyId;
       if (doc.share.has(parsed.docId)) {
         const record = doc.getMap(parsed.docId);
-        const key = CUSTOM_PREFIX + propertyId;
+        existingPropertyRecordId(record, parsed.docId);
         if (record.has(key)) {
           record.delete(key);
           cleared = true;
         }
       }
       if (cleared) {
-        await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), doc, prevSV);
+        await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), pendingUpdate, observed => {
+          if (!observed.share.has(parsed.docId)) return true;
+          const candidate = observed.getMap(parsed.docId);
+          existingPropertyRecordId(candidate, parsed.docId);
+          return !candidate.has(key);
+        }, propertyWriteFailure(parsed.docId));
       }
 
       return text({ workspaceId, docId: parsed.docId, propertyId, cleared });
     } finally {
+      propertyDoc?.destroy();
+      definitionsDoc?.destroy();
       socket.disconnect();
     }
   };

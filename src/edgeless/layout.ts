@@ -97,11 +97,13 @@ export function encloseBounds(
     maxX = Math.max(maxX, c.x + c.w);
     maxY = Math.max(maxY, c.y + c.h);
   }
+  const x = Math.floor(minX - padding);
+  const y = Math.floor(minY - padding - titleBand);
   return {
-    x: Math.floor(minX - padding),
-    y: Math.floor(minY - padding - titleBand),
-    w: Math.max(1, Math.ceil(maxX - minX + padding * 2)),
-    h: Math.max(1, Math.ceil(maxY - minY + padding * 2 + titleBand)),
+    x,
+    y,
+    w: Math.max(1, Math.ceil(maxX + padding) - x),
+    h: Math.max(1, Math.ceil(maxY + padding) - y),
   };
 }
 
@@ -127,15 +129,21 @@ export function parseXywhString(
   value: unknown
 ): { x: number; y: number; width: number; height: number } | null {
   if (typeof value !== "string") return null;
-  const m = value.match(
-    /^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$/
-  );
-  if (!m) return null;
-  return { x: Number(m[1]), y: Number(m[2]), width: Number(m[3]), height: Number(m[4]) };
+  const tuple = value.trim();
+  if (!tuple.startsWith("[") || !tuple.endsWith("]")) return null;
+  const parts = tuple.slice(1, -1).split(",").map(part => part.trim());
+  if (parts.length !== 4 || parts.some(part => !/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(part))) return null;
+  const [x, y, width, height] = parts.map(Number);
+  if (![x, y, width, height, x + width, y + height].every(Number.isFinite) || width < 0 || height < 0) return null;
+  return { x, y, width, height };
 }
 
 /** Inverse of `parseXywhString`. */
 export function formatXywhString(x: number, y: number, width: number, height: number): string {
+  if (![x, y, width, height, x + width, y + height].every(Number.isFinite)) {
+    throw new RangeError("Canvas bounds and their extents must be finite.");
+  }
+  if (width < 0 || height < 0) throw new RangeError("Canvas bounds must have non-negative dimensions.");
   return `[${x},${y},${width},${height}]`;
 }
 
@@ -245,10 +253,11 @@ export function estimateConnectorLabelXYWH(
   midpoint: { x: number; y: number } | null,
   maxWidth: number
 ): [number, number, number, number] {
-  const charWidth = fontSize * 0.55;
-  const estimatedW = Math.max(16, Math.ceil(labelText.length * charWidth));
-  const w = Math.min(estimatedW, maxWidth);
-  const h = Math.ceil(fontSize + 4);
+  const widths = labelText.split("\n").map(line => [...line].reduce((length, char) =>
+    length + fontSize * (/\p{ASCII}/u.test(char) ? 0.55 : 1), 0));
+  const w = Math.min(maxWidth, Math.ceil(widths.reduce((max, width) => Math.max(max, width), 16)));
+  const lines = widths.reduce((count, width) => count + Math.max(1, Math.ceil(width / w)), 0);
+  const h = Math.ceil((fontSize + 4) * lines);
   if (!midpoint) return [0, 0, Math.max(w, 16), Math.max(h, 16)];
   return [Math.round(midpoint.x - w / 2), Math.round(midpoint.y - h / 2), w, h];
 }
@@ -264,4 +273,100 @@ export function sortByFractionalIndex<T extends { index?: unknown }>(
     if (ai > bi) return 1;
     return 0;
   });
+}
+
+export interface XywhGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Dimension precedence for image geometry: page images prefer stored sizes, surface images prefer xywh. */
+export function pickImageDimension(
+  prevValue: number,
+  storedValue: number,
+  preferStored: boolean
+): number {
+  const positive = (value: number): boolean => Number.isFinite(value) && value > 0;
+  if (preferStored && positive(storedValue)) return storedValue;
+  if (positive(prevValue)) return prevValue;
+  if (positive(storedValue)) return storedValue;
+  return 0;
+}
+
+/**
+ * Merge an `update_edgeless_block` geometry patch.
+ *
+ * `prop:xywh` may be zero or stale for a page image while `prop:width` and
+ * `prop:height` already hold the intrinsic size the editor measured. Omitted
+ * fields therefore fall back to the stored dimensions instead of copying a
+ * zero or stale xywh back into the block.
+ */
+export function resolveImageUpdateGeometry(input: {
+  prev: XywhGeometry;
+  storedWidth: number;
+  storedHeight: number;
+  preferStored: boolean;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}): XywhGeometry & { propWidth?: number; propHeight?: number } {
+  const positive = (value: number): boolean => Number.isFinite(value) && value > 0;
+  const width = input.width ?? pickImageDimension(input.prev.width, input.storedWidth, input.preferStored);
+  const height = input.height ?? pickImageDimension(input.prev.height, input.storedHeight, input.preferStored);
+
+  return {
+    x: input.x ?? input.prev.x,
+    y: input.y ?? input.prev.y,
+    width,
+    height,
+    propWidth: positive(width) ? width : undefined,
+    propHeight: positive(height) ? height : undefined,
+  };
+}
+
+/**
+ * Pick the size an image should get when it becomes a surface child.
+ *
+ * `preferStored` is true when the image comes from a page note: the editor
+ * updates `prop:width`/`prop:height` on resize and leaves `prop:xywh` stale, so
+ * the stored size wins. Otherwise the existing xywh is authoritative.
+ */
+export function resolveSurfaceImageSize(input: {
+  placed: XywhGeometry;
+  storedWidth: number;
+  storedHeight: number;
+  preferStored: boolean;
+}): XywhGeometry {
+  const pick = (placedValue: number, storedValue: number): number =>
+    pickImageDimension(placedValue, storedValue, input.preferStored) || 100;
+  return {
+    x: input.placed.x,
+    y: input.placed.y,
+    width: pick(input.placed.width, input.storedWidth),
+    height: pick(input.placed.height, input.storedHeight),
+  };
+}
+
+/**
+ * Copy the canvas size into the stored image dimensions when a surface image
+ * moves into the page flow (a note, paragraph, list, or the page itself).
+ * Otherwise the destination keeps stale `prop:width`/`prop:height` and a later
+ * position-only update can resurface them.
+ */
+const PAGE_FLOW_IMAGE_FLAVOURS = new Set(["affine:note", "affine:paragraph", "affine:list"]);
+
+export function resolvePageImageSize(input: {
+  placed: XywhGeometry | null;
+  fromFlavour: unknown;
+  toFlavour: unknown;
+  isImage: boolean;
+}): { width: number; height: number } | null {
+  if (!input.isImage) return null;
+  if (input.fromFlavour !== "affine:surface") return null;
+  if (!PAGE_FLOW_IMAGE_FLAVOURS.has(String(input.toFlavour))) return null;
+  if (!input.placed || input.placed.width <= 0 || input.placed.height <= 0) return null;
+  return { width: input.placed.width, height: input.placed.height };
 }

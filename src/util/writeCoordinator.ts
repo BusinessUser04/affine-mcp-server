@@ -1,3 +1,5 @@
+import { addAbortListener } from "node:events";
+
 export type WriteCoordinatorErrorCode =
   | "WRITE_QUEUE_ABORTED"
   | "WRITE_QUEUE_TIMEOUT"
@@ -37,9 +39,10 @@ type QueueEntry = {
   operation: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
+  deadline: number;
   signal?: AbortSignal;
   timer?: ReturnType<typeof setTimeout>;
-  abortListener?: () => void;
+  abortSubscription?: ReturnType<typeof addAbortListener>;
 };
 
 type ScopeState = {
@@ -110,16 +113,15 @@ export class WriteCoordinator {
         operation,
         resolve: value => resolve(value as T),
         reject,
+        deadline: performance.now() + this.maxWaitMs,
         signal,
       };
       scopeState.queue.push(entry);
 
       if (signal) {
-        const abortListener = () => {
+        entry.abortSubscription = addAbortListener(signal, () => {
           this.removeQueued(scopeState, entry, this.queueError("WRITE_QUEUE_ABORTED", scope));
-        };
-        entry.abortListener = abortListener;
-        signal.addEventListener("abort", abortListener, { once: true });
+        });
       }
 
       entry.timer = setTimeout(() => {
@@ -142,9 +144,17 @@ export class WriteCoordinator {
   }
 
   private startNext(scope: string, state: ScopeState): void {
-    const entry = state.queue.shift();
-    if (entry) {
+    for (let entry = state.queue.shift(); entry; entry = state.queue.shift()) {
       this.clearWait(entry);
+      if (entry.signal?.aborted) {
+        entry.reject(this.queueError("WRITE_QUEUE_ABORTED", scope));
+        continue;
+      }
+      // The previous operation can settle before an overdue timer callback runs.
+      if (performance.now() >= entry.deadline) {
+        entry.reject(this.queueError("WRITE_QUEUE_TIMEOUT", scope));
+        continue;
+      }
       void this.executeQueued(scope, state, entry);
       return;
     }
@@ -183,10 +193,7 @@ export class WriteCoordinator {
       clearTimeout(entry.timer);
       entry.timer = undefined;
     }
-    if (entry.signal && entry.abortListener) {
-      entry.signal.removeEventListener("abort", entry.abortListener);
-      entry.abortListener = undefined;
-    }
+    entry.abortSubscription?.[Symbol.dispose]();
   }
 
   private queueError(code: WriteCoordinatorErrorCode, scope: string): WriteCoordinatorError {
