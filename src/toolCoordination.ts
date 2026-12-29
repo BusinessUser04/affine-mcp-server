@@ -1,5 +1,6 @@
 import { z, type ZodRawShape } from "zod/v3";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
 import { applyReadableDocumentUpdate } from "./util/docUpdate.js";
@@ -58,8 +59,8 @@ export async function currentDocumentRevision(gql: GraphQLClient, workspaceId: s
     applyReadableDocumentUpdate(doc, snapshot.missing);
     return documentRevision(doc, isDocumentRegistered(workspaceDoc, docId));
   } finally {
-    doc.destroy();
-    workspaceDoc.destroy();
+    disposeSnapshotDoc(doc);
+    disposeSnapshotDoc(workspaceDoc);
     socket.disconnect();
   }
 }

@@ -2,6 +2,7 @@ import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import { generateKeyBetween } from "fractional-indexing";
 import { isDeepStrictEqual } from "node:util";
 
@@ -644,7 +645,7 @@ function applyOrganizeSnapshot(snapshot: string | undefined) {
     }
     return doc;
   } catch (error) {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     throw error;
   }
 }
@@ -688,7 +689,7 @@ export async function requireOrganizeFolder(socket: WorkspaceSocket, workspaceId
   try {
     ensureNodeIsFolder(organizeNodeMap(readOrganizeNodes(doc)), folderId);
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
   }
 }
 
@@ -705,7 +706,7 @@ async function saveFoldersDoc(
       try {
         if (confirm(observed)) return;
       } finally {
-        observed.destroy();
+        disposeSnapshotDoc(observed);
       }
     }
   } catch {
@@ -740,7 +741,7 @@ export async function addOrganizeLinkToFolder(
   try {
     assertOrganizeTarget(workspaceDoc, type, targetId);
   } finally {
-    workspaceDoc.destroy();
+    disposeSnapshotDoc(workspaceDoc);
   }
   const { docId, doc, pendingUpdate } = await loadFoldersDoc(socket, workspaceId);
   try {
@@ -759,7 +760,7 @@ export async function addOrganizeLinkToFolder(
     await saveFoldersDoc(socket, workspaceId, docId, pendingUpdate, linkId, observed => matchingOrganizeNode(observed, link));
     return { ...link, storageDocId: docId };
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
   }
 }
 
@@ -794,7 +795,7 @@ export function registerOrganizeTools(
     } catch {
       // A read failure cannot confirm the organizer action.
     } finally {
-      observed?.destroy();
+      disposeSnapshotDoc(observed);
     }
     throw new ToolFailure(`Collection '${collectionId}' could not be verified after writing.`, "collection_write_unconfirmed",
       `Use get_collection to check '${collectionId}' before retrying.`);
@@ -848,7 +849,7 @@ export function registerOrganizeTools(
       await saveWorkspaceRootDoc(socket, workspaceId, pendingUpdate, collectionId, next);
       return next;
     } finally {
-      rootDoc?.destroy();
+      disposeSnapshotDoc(rootDoc);
       socket.disconnect();
     }
   }
@@ -871,7 +872,7 @@ export function registerOrganizeTools(
             return title;
           }
         } finally {
-          pageDoc.destroy();
+          disposeSnapshotDoc(pageDoc);
         }
       }
       if (attempt + 1 < attempts) {
@@ -991,7 +992,7 @@ export function registerOrganizeTools(
       const collections = current ? readCollections(current) : [];
       return text([...collections].sort((left, right) => left.name.localeCompare(right.name)));
     } finally {
-      rootDoc?.destroy();
+      disposeSnapshotDoc(rootDoc);
       socket.disconnect();
     }
   };
@@ -1025,7 +1026,7 @@ export function registerOrganizeTools(
       }
       return text(collection);
     } finally {
-      rootDoc?.destroy();
+      disposeSnapshotDoc(rootDoc);
       socket.disconnect();
     }
   };
@@ -1080,7 +1081,7 @@ export function registerOrganizeTools(
       await saveWorkspaceRootDoc(socket, resolvedWorkspaceId, pendingUpdate, collection.id, collection);
       return text(collection);
     } finally {
-      rootDoc?.destroy();
+      disposeSnapshotDoc(rootDoc);
       socket.disconnect();
     }
   };
@@ -1200,7 +1201,7 @@ export function registerOrganizeTools(
       await saveWorkspaceRootDoc(socket, resolvedWorkspaceId, pendingUpdate, collectionId, null);
       return text({ success: true, collectionId });
     } finally {
-      rootDoc?.destroy();
+      disposeSnapshotDoc(rootDoc);
       socket.disconnect();
     }
   };
@@ -1405,7 +1406,7 @@ export function registerOrganizeTools(
         storageDocId: docId,
       });
     } finally {
-      foldersDoc?.destroy();
+      disposeSnapshotDoc(foldersDoc);
       socket.disconnect();
     }
   };

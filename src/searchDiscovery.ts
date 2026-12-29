@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { decodeDocumentSnapshotBase64 } from "./documentSnapshot.js";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { ToolFailure } from "./util/mcp.js";
@@ -78,7 +79,7 @@ function readLegacyInventory(snapshot: string, workspaceId: string): SearchDisco
     for (const id of excluded) docIds.delete(id);
     return finishInventory(docIds, incomplete);
   } finally {
-    root.destroy();
+    disposeSnapshotDoc(root);
   }
 }
 

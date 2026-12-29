@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { ToolFailure } from "./util/mcp.js";
 
 export function incompleteSnapshot(guid: string) {
@@ -95,7 +96,7 @@ export function recoverPropertyDependencies(doc: Y.Doc, guid: string, legacyBase
   } catch {
     throw incompleteSnapshot(guid);
   } finally {
-    patch.destroy();
-    legacy.destroy();
+    disposeSnapshotDoc(patch);
+    disposeSnapshotDoc(legacy);
   }
 }

@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import { GraphQLClient } from "../graphqlClient.js";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import FormData from "form-data";
 import fetch from "node-fetch";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
@@ -275,9 +276,9 @@ async function verifyWorkspaceInitialization(
       throw new Error("AFFiNE did not confirm the initial workspace document's registration and contents.");
     }
   } finally {
-    expectedPage.destroy();
-    pageDoc.destroy();
-    rootDoc.destroy();
+    disposeSnapshotDoc(expectedPage);
+    disposeSnapshotDoc(pageDoc);
+    disposeSnapshotDoc(rootDoc);
   }
 }
 

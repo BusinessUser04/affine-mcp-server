@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./disposeDoc.js";
 
 function orderPlainObjectKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(orderPlainObjectKeys);
@@ -43,7 +44,7 @@ export function documentMutationRevision(doc: Y.Doc, registered = true): string 
     Y.applyUpdate(snapshot, Y.encodeStateAsUpdate(doc));
     return documentRevision(snapshot, registered);
   } finally {
-    snapshot.destroy();
+    disposeSnapshotDoc(snapshot);
   }
 }
 

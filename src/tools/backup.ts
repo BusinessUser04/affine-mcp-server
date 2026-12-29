@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v3";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import { decodeDocumentSnapshotBase64, loadSnapshotDocument } from "../documentSnapshot.js";
 import type { GraphQLClient } from "../graphqlClient.js";
 import {
@@ -87,7 +88,7 @@ async function readWorkspaceDocuments(socket: WorkspaceSocket, workspaceId: stri
     }
     return { active, registered };
   } finally {
-    root.destroy();
+    disposeSnapshotDoc(root);
   }
 }
 
@@ -141,7 +142,7 @@ async function captureWorkspaceBackup(gql: GraphQLClient, workspaceId: string, d
         fitWorkspaceBackupCaptureBudget(documents, nativeBytes);
         collectSourceBlobKeys(doc, blobSources, docId);
       } finally {
-        doc.destroy();
+        disposeSnapshotDoc(doc);
       }
     }
     return { documents, blobSources, nativeBytes };
@@ -169,7 +170,7 @@ function verifyPortableBundle(
     try {
       collectSourceBlobKeys(doc, sourceBlobDocs, sourceDocId);
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
   }
   const supplied = new Set(bundle.blobs.map(blob => blob.key));

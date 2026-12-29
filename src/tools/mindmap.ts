@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import { z } from "zod/v3";
 import type { GraphQLClient } from "../graphqlClient.js";
 import { text, toolError, ToolFailure } from "../util/mcp.js";
@@ -465,7 +466,7 @@ export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defa
       return text({ ok: true, workspaceId, docId: p.docId, surfaceBlockId: ctx.surfaceId, ...(p.compact ? compactMindmap(result) : result) }) as CallToolResult;
     } catch (error) {
       return toolError(error, { code: error instanceof ToolFailure ? error.code : "mindmap_operation_failed" }) as CallToolResult;
-    } finally { socket?.disconnect(); doc.destroy(); }
+    } finally { socket?.disconnect(); disposeSnapshotDoc(doc); }
   };
   server.registerTool("create_mindmap", {
     title: "Create Native Mindmap",

@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { isDeepStrictEqual } from "node:util";
 import { createLifecycleDocument } from "./lifecycle.js";
 import { hasUnsafeMarkdownLinkScheme } from "./markdown/safety.js";
@@ -73,7 +74,7 @@ function decodeUpdate(bytes: Uint8Array): Y.Doc {
     if (doc.store.pendingStructs || doc.store.pendingDs) invalid("Native backup contains an incomplete Yjs snapshot.");
     return doc;
   } catch (error) {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     if (error instanceof ToolFailure) throw error;
     return invalid("Native backup contains an invalid Yjs update.");
   }
@@ -331,8 +332,8 @@ function cloneSnapshot(update: Uint8Array, context: RenameReferences): { update:
     const title = rawTitle instanceof Y.Text ? rawTitle.toString() : typeof rawTitle === "string" ? rawTitle : undefined;
     return { update: Y.encodeStateAsUpdate(target), title };
   } finally {
-    source.destroy();
-    target.destroy();
+    disposeSnapshotDoc(source);
+    disposeSnapshotDoc(target);
   }
 }
 
@@ -391,7 +392,7 @@ function remapDatabaseCells(columns: unknown, cells: unknown, context: RenameRef
     // Clone the integrated map to give it a new parent when assembling the page.
     return cells instanceof Y.Map ? cells.clone() : cells;
   } finally {
-    staging.destroy();
+    disposeSnapshotDoc(staging);
   }
 }
 
@@ -448,7 +449,7 @@ async function legacyWorkspaceRoot(socket: WorkspaceSocket, workspaceId: string)
   const root = decodeUpdate(Buffer.from(snapshot.missing, "base64"));
   const pages = root.getMap("meta").get("pages");
   if (pages !== undefined && !(pages instanceof Y.Array)) {
-    root.destroy();
+    disposeSnapshotDoc(root);
     invalid("Destination workspace has invalid page metadata.");
   }
   return root;
@@ -477,7 +478,7 @@ export async function validateNativeBackupRestoreTargets(
       if (content.notFound !== true) invalid("AFFiNE did not confirm that a generated restore target is unused.");
     }
   } finally {
-    root.destroy();
+    disposeSnapshotDoc(root);
   }
 }
 
@@ -498,7 +499,7 @@ function assertNativeSnapshotContent(restored: Y.Doc, expected: Uint8Array): voi
       invalid("AFFiNE returned document content that differs from the prepared restore.");
     }
   } finally {
-    planned.destroy();
+    disposeSnapshotDoc(planned);
   }
 }
 
@@ -511,7 +512,7 @@ async function createLegacyRestoreDocument(
   try {
     if (isDocumentRegistered(before, doc.docId)) invalid("A generated restore target is already registered.");
   } finally {
-    before.destroy();
+    disposeSnapshotDoc(before);
   }
   const current = await loadDoc(socket, workspaceId, doc.docId);
   if (current.notFound !== true) invalid("AFFiNE did not confirm that a generated restore target is unused.");
@@ -535,7 +536,7 @@ async function createLegacyRestoreDocument(
     await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(pending.finish()).toString("base64"));
     await ensureDocumentCreator(socket, workspaceId, doc.docId, creatorId);
   } finally {
-    root.destroy();
+    disposeSnapshotDoc(root);
   }
 }
 
@@ -569,8 +570,8 @@ export async function applyNativeBackupRestore(
         }
         results.push({ ...identity, status: "restored", revision: documentRevision(restored, !native) });
       } finally {
-        root?.destroy();
-        restored.destroy();
+        disposeSnapshotDoc(root);
+        disposeSnapshotDoc(restored);
       }
     } catch (error) {
       failed = true;

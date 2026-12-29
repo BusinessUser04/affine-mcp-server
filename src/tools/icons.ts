@@ -2,6 +2,7 @@ import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { isDeepStrictEqual } from "node:util";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 
 import { GraphQLClient } from "../graphqlClient.js";
 import { receipt, ToolFailure } from "../util/mcp.js";
@@ -108,7 +109,7 @@ export function registerIconTools(
         throw new ToolFailure(`Document '${docId}' was not found in the workspace.`, "explorer_icon_target_not_found");
       }
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
   }
 

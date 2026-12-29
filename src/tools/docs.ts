@@ -68,6 +68,7 @@ import {
   snapshotContainsInitialDocumentUpdate,
 } from "../lifecycle.js";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { implicitDatabaseViewColumnWidth, registerDatabaseMutationTools } from "./databaseMutation.js";
@@ -1231,7 +1232,7 @@ async function verifyWorkspacePageRemoved(
       if (root.store.pendingStructs || root.store.pendingDs || !validPageInventory(pages)) throw unconfirmed();
       if (!workspacePageById(root, docId)) return;
     } finally {
-      root.destroy();
+      disposeSnapshotDoc(root);
     }
   }
   // A stale replica can still list the page after the acknowledged write.
@@ -1570,7 +1571,7 @@ export function registerDocTools(
       doc.getMap("root").set("text", value);
       return richTextValueToDeltas(value) ?? [];
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
   }
 
@@ -2100,7 +2101,7 @@ export function registerDocTools(
       }
       return doc;
     } catch (error) {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       throw error;
     }
   }
@@ -3897,7 +3898,7 @@ export function registerDocTools(
       if (standalone && !dispatchStarted && error instanceof Error) markWriteNotApplied(error);
       throw error;
     } finally {
-      doc?.destroy();
+      disposeSnapshotDoc(doc);
       socket?.disconnect();
     }
   }
@@ -4937,7 +4938,7 @@ export function registerDocTools(
         placement: { parentId: skeleton.noteId },
       }, []);
     } finally {
-      skeleton.doc.destroy();
+      disposeSnapshotDoc(skeleton.doc);
     }
   }
 
@@ -5407,7 +5408,7 @@ export function registerDocTools(
               && creator.createdBy.trim().length > 0;
           }
         } finally {
-          workspaceDoc.destroy();
+          disposeSnapshotDoc(workspaceDoc);
         }
       }
     } catch {
@@ -5796,7 +5797,7 @@ export function registerDocTools(
             const title = asBlockText(page?.get("prop:title")) || null;
             if (timeRemaining()) titles.set(docId, title);
           } finally {
-            doc.destroy();
+            disposeSnapshotDoc(doc);
           }
         });
         const result = await Promise.race([allowUnavailable ? Promise.allSettled(reads) : Promise.all(reads), budget]);
@@ -5854,7 +5855,7 @@ export function registerDocTools(
             return text(connection);
           }
         } finally {
-          workspaceDoc.destroy();
+          disposeSnapshotDoc(workspaceDoc);
           socket.disconnect();
         }
       }
@@ -5934,7 +5935,7 @@ export function registerDocTools(
             }
           }
         } finally {
-          wsDoc.destroy();
+          disposeSnapshotDoc(wsDoc);
           socket.disconnect();
         }
       } catch (error) {
@@ -6201,7 +6202,7 @@ export function registerDocTools(
         nextOffset: hasMore ? offset + matches.length : null,
       });
     } finally {
-      wsDoc.destroy();
+      disposeSnapshotDoc(wsDoc);
       socket.disconnect();
     }
   };
@@ -6295,7 +6296,7 @@ export function registerDocTools(
         truncated,
       });
     } finally {
-      wsDoc.destroy();
+      disposeSnapshotDoc(wsDoc);
       socket.disconnect();
     }
   };
@@ -6416,7 +6417,7 @@ export function registerDocTools(
     } catch {
       // An unavailable or malformed read cannot confirm a tag change.
     } finally {
-      observed?.destroy();
+      disposeSnapshotDoc(observed);
     }
     throw new ToolFailure(
       "The workspace tag change could not be verified.",
@@ -6604,7 +6605,7 @@ export function registerDocTools(
         ...await getTagSnapshotReceipt(socket, workspaceId, parsed.docId),
       });
     } finally {
-      wsDoc?.destroy();
+      disposeSnapshotDoc(wsDoc);
       socket.disconnect();
     }
   };
@@ -6693,7 +6694,7 @@ export function registerDocTools(
         warnings,
       });
     } finally {
-      wsDoc?.destroy();
+      disposeSnapshotDoc(wsDoc);
       socket.disconnect();
     }
   };
@@ -6810,8 +6811,8 @@ export function registerDocTools(
         workspaceTags: page ? getStringArray(getTagArray(page)) : undefined,
       });
     } finally {
-      workspaceDoc.destroy();
-      doc.destroy();
+      disposeSnapshotDoc(workspaceDoc);
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   }
@@ -7034,8 +7035,8 @@ export function registerDocTools(
       }
       return text({ blocks: matches, revision });
     } finally {
-      doc.destroy();
-      workspaceDoc.destroy();
+      disposeSnapshotDoc(doc);
+      disposeSnapshotDoc(workspaceDoc);
       socket.disconnect();
     }
   };
@@ -8388,7 +8389,7 @@ export function registerDocTools(
       const pages = lifecycle ? await readLifecycleDiscoveryPages(socket, workspaceId, meta) : getWorkspacePageEntries(meta);
       return new Map(pages.map(({ id, title, inTrash }) => [id, { id, title, inTrash }]));
     } finally {
-      workspaceDoc.destroy();
+      disposeSnapshotDoc(workspaceDoc);
     }
   }
 
@@ -8413,7 +8414,7 @@ export function registerDocTools(
     } catch {
       return { state: "unconfirmed" as const };
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
   }
 
@@ -8706,7 +8707,7 @@ export function registerDocTools(
         docId: parsed.docId,
         title: newTitle,
       });
-    } finally { pageDoc.destroy(); wsDoc?.destroy(); socket.disconnect(); }
+    } finally { disposeSnapshotDoc(pageDoc); disposeSnapshotDoc(wsDoc); socket.disconnect(); }
   };
   server.registerTool("update_doc_title", {
     title: "Update Document Title",
@@ -9977,7 +9978,7 @@ export function registerDocTools(
         ...lookup,
       };
     } catch (error) {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
       throw error;
     }
@@ -10014,7 +10015,7 @@ export function registerDocTools(
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
       return rowBlockIds;
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   }
@@ -10117,7 +10118,7 @@ export function registerDocTools(
         databaseBlockId: parsed.databaseBlockId,
       });
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -10249,7 +10250,7 @@ export function registerDocTools(
       });
       return text({ rows, ...page });
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -10310,7 +10311,7 @@ export function registerDocTools(
         views: readDatabaseViewDefs(ctx.dbBlock, ctx),
       });
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -10391,7 +10392,7 @@ export function registerDocTools(
       }
       return rowBlockIds;
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   }
@@ -10502,7 +10503,7 @@ export function registerDocTools(
       document.getMap("canonical").set("cell", textValue);
       return richTextValueToDeltas(textValue) ?? [];
     } finally {
-      document.destroy();
+      disposeSnapshotDoc(document);
     }
   }
 
@@ -10631,7 +10632,7 @@ export function registerDocTools(
           throw new ToolFailure("Database rows were submitted but could not be verified.", "database_sync_unverified",
             "Read the database before retrying. Another writer may have changed the rows.");
         } finally {
-          saved?.doc.destroy();
+          disposeSnapshotDoc(saved?.doc);
           saved?.socket.disconnect();
         }
       }
@@ -10648,7 +10649,7 @@ export function registerDocTools(
         })),
       };
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   }
@@ -10691,7 +10692,7 @@ export function registerDocTools(
       }
       return { docId, databaseBlockId, columns: columnIds, rowCount: items.length, csv: formatDatabaseCsv(records()), ...page };
     } finally {
-      ctx.doc.destroy();
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   }
@@ -10884,7 +10885,7 @@ export function registerDocTools(
         },
       };
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   };
@@ -10940,7 +10941,7 @@ export function registerDocTools(
         const payload = { ok: true, blockId: params.databaseBlockId, ...result };
         return { ...text(payload), structuredContent: payload };
       } finally {
-        ctx.doc.destroy();
+        disposeSnapshotDoc(ctx.doc);
         ctx.socket.disconnect();
       }
     },
@@ -12811,8 +12812,8 @@ export function registerDocTools(
         ? text({ updated, results, revision })
         : text({ ...results[0]!, revision });
     } finally {
-      doc.destroy();
-      workspaceDoc.destroy();
+      disposeSnapshotDoc(doc);
+      disposeSnapshotDoc(workspaceDoc);
       socket.disconnect();
     }
   };
@@ -12847,7 +12848,7 @@ export function registerDocTools(
         const payload = { blockId: params.blockId, ...result };
         return { ...text(payload), structuredContent: payload };
       } finally {
-        doc.destroy();
+        disposeSnapshotDoc(doc);
         socket.disconnect();
       }
     },
@@ -12894,7 +12895,7 @@ export function registerDocTools(
       }
       return text({ updated: changed, blockId: params.blockId });
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   };
@@ -13003,7 +13004,7 @@ export function registerDocTools(
         },
       });
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   };
@@ -13093,7 +13094,7 @@ export function registerDocTools(
         },
       });
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   };
@@ -13222,7 +13223,7 @@ export function registerDocTools(
         block: blockSnapshot(blocks, params.blockId),
       });
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   };
@@ -13316,7 +13317,7 @@ export function registerDocTools(
         prunedConnectors,
       });
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   };

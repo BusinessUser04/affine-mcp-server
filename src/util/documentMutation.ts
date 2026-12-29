@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./disposeDoc.js";
 import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "./documentRevision.js";
 import { applyReadableDocumentUpdate } from "./docUpdate.js";
 import { ToolFailure } from "./mcp.js";
@@ -31,7 +32,7 @@ export class DocumentMutation {
       applyReadableDocumentUpdate(root, snapshot);
       this.#registered = isDocumentRegistered(root, this.docId);
     } finally {
-      root.destroy();
+      disposeSnapshotDoc(root);
     }
   }
 
@@ -42,7 +43,7 @@ export class DocumentMutation {
 
   observeSnapshot(snapshot: string | undefined): void {
     if (this.#wrote) return;
-    this.#doc?.destroy();
+    disposeSnapshotDoc(this.#doc);
     this.#doc = snapshot ? new Y.Doc() : null;
     if (this.#doc && snapshot) applyReadableDocumentUpdate(this.#doc, snapshot);
     if (this.expectedRevision === undefined) return;
@@ -68,7 +69,7 @@ export class DocumentMutation {
       : documentRevision(this.#doc, this.#registered);
   }
 
-  destroy() { this.#doc?.destroy(); }
+  destroy() { disposeSnapshotDoc(this.#doc); }
 }
 
 export function documentRevisionUnavailable(docId: string): ToolFailure {

@@ -3,6 +3,7 @@ import { captureDocUpdate } from "./util/docUpdate.js";
 import { io, Socket } from "socket.io-client";
 import { setTimeout as delay } from "node:timers/promises";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { ToolFailure } from "./util/mcp.js";
 import { readLimitedResponseBody } from "./util/httpResponse.js";
 import { activeDocumentMutation } from "./util/documentMutation.js";
@@ -781,7 +782,7 @@ async function workspacePageHasUpdatedDate(
     const currentDate = page?.get("updatedDate");
     return typeof currentDate === "number" && currentDate >= updatedDate;
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
   }
 }
 
@@ -842,7 +843,7 @@ async function updateWorkspacePageUpdatedDate(
             throw error;
           }
         } finally {
-          doc.destroy();
+          disposeSnapshotDoc(doc);
         }
       } catch (error) {
         const retryDelay = WORKSPACE_METADATA_RETRY_DELAYS_MS[attempt];

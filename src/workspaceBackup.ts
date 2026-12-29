@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod/v3";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { assertNativeSnapshotContent, decodeDocumentSnapshotBase64, loadSnapshotDocument } from "./documentSnapshot.js";
 import { renderBlocksToMarkdown } from "./markdown/render.js";
 import { richTextValueToDeltas, richTextValueToString } from "./markdown/richText.js";
@@ -195,7 +196,7 @@ export function describeNativeBackupDocument(sourceDocId: string, doc: Y.Doc, re
       markdownSha256: digest(supplement.markdown),
     } satisfies WorkspaceBackupDocument;
   } finally {
-    checkpoint.destroy();
+    disposeSnapshotDoc(checkpoint);
   }
 }
 
@@ -252,7 +253,7 @@ export function validateWorkspaceBackupBundle(bundle: WorkspaceBackupBundle): Pa
     try {
       if (nativePageTitle(doc) !== item.title) throw integrityFailure();
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
     return { sourceDocId: item.sourceDocId, title: item.title, update };
   });
@@ -277,7 +278,7 @@ export function fitWorkspaceBackupCaptureBudget(documents: WorkspaceBackupDocume
       bytes -= saved;
       if (bytes <= MAX_MARKDOWN_BYTES) return;
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
   }
   throw sizeFailure();
