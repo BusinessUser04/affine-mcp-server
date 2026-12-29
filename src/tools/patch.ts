@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v3";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import type { GraphQLClient } from "../graphqlClient.js";
 import {
   MAX_PATCH_BLOCKS, MAX_PATCH_CHARS, planMarkdownPatch, verifyMarkdownBlocks, writeMarkdownPatch,
@@ -39,10 +40,10 @@ async function loadPatchSnapshot(socket: SyncSocket, workspaceId: string, docId:
     }
     return { doc, revision: documentRevision(doc, isDocumentRegistered(workspaceDoc, docId)) };
   } catch (error) {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     throw error;
   } finally {
-    workspaceDoc.destroy();
+    disposeSnapshotDoc(workspaceDoc);
   }
 }
 
@@ -61,7 +62,7 @@ export function registerPatchTools(server: McpServer, gql: GraphQLClient, defaul
       try {
         return await handle({ ...snapshot, socket, workspaceId });
       } finally {
-        snapshot.doc.destroy();
+        disposeSnapshotDoc(snapshot.doc);
       }
     } finally {
       socket.disconnect();
@@ -98,7 +99,7 @@ export function registerPatchTools(server: McpServer, gql: GraphQLClient, defaul
           verified = verifyMarkdownBlocks(observed.doc, plan.changes).every(check => check.matches);
           if (!verified) warnings.push("The server acknowledged the patch, but the current content differs from the intended changes. Review the document before retrying.");
         } finally {
-          observed.doc.destroy();
+          disposeSnapshotDoc(observed.doc);
         }
       } catch {
         warnings.push("The server acknowledged the patch, but read-back verification is unavailable. Read the document before retrying.");

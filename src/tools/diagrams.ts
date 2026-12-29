@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import { z } from "zod/v3";
 import { DIAGRAM_LAYOUT_LIMITS, MAX_DIAGRAM_COORDINATE } from "../diagramLayout.js";
 import type { GraphQLClient } from "../graphqlClient.js";
@@ -209,14 +210,14 @@ export function registerDiagramTools(
           verifyExpected(helpers.getSurfaceElementsValueMap(confirmed.getMap("blocks"), { create: false }), expectation);
           return text({ ...target, ...plan, revision: documentRevision(confirmed, registered) });
         } finally {
-          confirmed.destroy();
+          disposeSnapshotDoc(confirmed);
         }
       } catch (error) {
         return uncertainWrite(request, workspaceId, expectation, error);
       }
     } finally {
-      doc.destroy();
-      workspaceDoc.destroy();
+      disposeSnapshotDoc(doc);
+      disposeSnapshotDoc(workspaceDoc);
       socket.disconnect();
     }
   };

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { captureDocUpdate } from "./util/docUpdate.js";
 import { ToolFailure } from "./util/mcp.js";
 
@@ -162,7 +163,7 @@ export function loadSnapshotDocument(update: Uint8Array): Y.Doc {
     documentContent(doc);
     return doc;
   } catch {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     throw unsupported();
   }
 }

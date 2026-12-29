@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { GraphQLResponseError, type GraphQLClient } from "./graphqlClient.js";
 import { richTextValueToString } from "./markdown/richText.js";
 import { wholeGraphemeSlice } from "./util/unicode.js";
@@ -548,7 +549,7 @@ export async function collectWorkspaceSearchCorpus(
           }
           coverage.scannedDocuments++;
         } finally {
-          doc.destroy();
+          disposeSnapshotDoc(doc);
         }
       }
     }

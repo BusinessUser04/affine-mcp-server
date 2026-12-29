@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fork compatibility (local proposal)
 - `AFFINE_PUBLIC_URL`: optional human-facing AFFiNE origin for `url` and `deepLink` fields. API, GraphQL, WebSocket, blob, backup and sign-in traffic keep `AFFINE_BASE_URL`. HTTPS is required except for loopback. When unset, links are unchanged.
 - `list_workspace_tree` omits trashed documents by default and reports `trashedExcluded`; `includeTrash: true` restores upstream output. Trashed snapshots are not loaded. `get_orphan_docs` and `list_children` are unchanged.
+- Dispose Yjs snapshots without per-subdocument teardown again. The fork had this fix in 3.10.2-skye; the 3.22.1 sync lost it. In a workspace with thousands of documents and a long edit history, one search or read could block the HTTP server, health checks included, for seconds.
 
 ## [3.22.1] - 2026-12-29
 

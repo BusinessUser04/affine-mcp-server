@@ -4,6 +4,7 @@ import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween } from "fractional-indexing";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 import { GraphQLClient } from "../graphqlClient.js";
 import { text, ToolFailure } from "../util/mcp.js";
 import { secureRandomString } from "../util/random.js";
@@ -281,7 +282,7 @@ export function registerPropertyTools(
       }
       return { doc, pendingUpdate: captureDocUpdate(doc), existed };
     } catch (error) {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
       throw error;
     }
   }
@@ -309,7 +310,7 @@ export function registerPropertyTools(
     } catch {
       // An unavailable read cannot confirm the write.
     } finally {
-      observed?.destroy();
+      disposeSnapshotDoc(observed);
     }
     throw failure;
   }
@@ -354,7 +355,7 @@ export function registerPropertyTools(
         }
       }
     } finally {
-      wsDoc.destroy();
+      disposeSnapshotDoc(wsDoc);
     }
   }
 
@@ -403,7 +404,7 @@ export function registerPropertyTools(
       ));
       return text({ workspaceId, docId: parsed.docId, date, updated });
     } finally {
-      propsDoc?.destroy();
+      disposeSnapshotDoc(propsDoc);
       socket.disconnect();
     }
   };
@@ -458,10 +459,10 @@ export function registerPropertyTools(
       }
       return text({ workspaceId, docId: parsed.docId, ...native });
     } finally {
-      legacyProps?.destroy();
-      legacyInfo?.destroy();
-      propsDoc?.destroy();
-      infoDoc?.destroy();
+      disposeSnapshotDoc(legacyProps);
+      disposeSnapshotDoc(legacyInfo);
+      disposeSnapshotDoc(propsDoc);
+      disposeSnapshotDoc(infoDoc);
       socket.disconnect();
     }
   };
@@ -528,7 +529,7 @@ export function registerPropertyTools(
         created: true,
       });
     } finally {
-      infoDoc?.destroy();
+      disposeSnapshotDoc(infoDoc);
       socket.disconnect();
     }
   };
@@ -578,7 +579,7 @@ export function registerPropertyTools(
 
       return text({ workspaceId, propertyId: def.id, name: def.name, deleted: true });
     } finally {
-      infoDoc?.destroy();
+      disposeSnapshotDoc(infoDoc);
       socket.disconnect();
     }
   };
@@ -658,8 +659,8 @@ export function registerPropertyTools(
         updated,
       });
     } finally {
-      propertyDoc?.destroy();
-      definitionsDoc?.destroy();
+      disposeSnapshotDoc(propertyDoc);
+      disposeSnapshotDoc(definitionsDoc);
       socket.disconnect();
     }
   };
@@ -729,8 +730,8 @@ export function registerPropertyTools(
 
       return text({ workspaceId, docId: parsed.docId, propertyId, cleared });
     } finally {
-      propertyDoc?.destroy();
-      definitionsDoc?.destroy();
+      disposeSnapshotDoc(propertyDoc);
+      disposeSnapshotDoc(definitionsDoc);
       socket.disconnect();
     }
   };

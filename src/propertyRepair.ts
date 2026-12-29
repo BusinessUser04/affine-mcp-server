@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { applySnapshot, checkSnapshot, incompleteSnapshot, recoverPropertyDependencies } from "./propertySnapshot.js";
 import { docPropertiesDocId } from "./util/docCreator.js";
 import { ToolFailure } from "./util/mcp.js";
@@ -95,12 +96,12 @@ export async function repairDocProperties(options: RepairOptions) {
     } catch {
       // A denied or incomplete read cannot confirm the repair.
     } finally {
-      observed.destroy();
+      disposeSnapshotDoc(observed);
     }
     throw new ToolFailure("Could not verify the property repair.", "property_repair_unconfirmed",
       "The update may have been saved. Inspect the workspace and run a fresh preview before retrying.");
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     socket.disconnect();
   }
 }

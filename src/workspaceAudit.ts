@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import { decodeDocumentSnapshotBase64 } from "./documentSnapshot.js";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { ToolFailure } from "./util/mcp.js";
@@ -73,7 +74,7 @@ function readNativeUpdate(update: Uint8Array): Y.Doc {
     if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("Incomplete document snapshot");
     return doc;
   } catch (error) {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     throw error;
   }
 }
@@ -272,7 +273,7 @@ export function inspectAuditPage(update: Uint8Array, target: AuditTarget, contex
       references: collectReferences(blocks, rootId, context),
     };
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
   }
 }
 
@@ -305,7 +306,7 @@ async function readInventory(socket: WorkspaceSocket, input: AuditInput): Promis
         return { docId, inTrash };
       });
     } finally {
-      doc.destroy();
+      disposeSnapshotDoc(doc);
     }
   }
   const ids = new Set<string>();

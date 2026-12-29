@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./util/disposeDoc.js";
 import {
   applyWorkspaceDocLifecycle,
   assertLifecycleWritable,
@@ -35,8 +36,8 @@ export function snapshotContainsInitialDocumentUpdate(snapshot: string, initialU
     const observedRoots = pageRoots(observed);
     return expectedRoots.length === 1 && observedRoots.length === 1 && expectedRoots[0] === observedRoots[0];
   } finally {
-    initial.destroy();
-    observed.destroy();
+    disposeSnapshotDoc(initial);
+    disposeSnapshotDoc(observed);
   }
 }
 

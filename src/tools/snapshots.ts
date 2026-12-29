@@ -17,6 +17,7 @@ import {
   type WorkspaceSocket,
 } from "../ws.js";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "../util/disposeDoc.js";
 
 const store = new DocumentSnapshotStore();
 function snapshotResult(payload: Record<string, unknown>) {
@@ -74,7 +75,7 @@ async function assertActiveDocument(socket: WorkspaceSocket, workspaceId: string
     }
     return true;
   } finally {
-    workspace.destroy();
+    disposeSnapshotDoc(workspace);
   }
 }
 
@@ -140,7 +141,7 @@ export function registerSnapshotTools(
       try {
         return snapshotResult({ ok: true, workspaceId, docId, ...store.create(identity, current.update, current.revision) });
       } finally {
-        current.doc.destroy();
+        disposeSnapshotDoc(current.doc);
       }
     }),
   );
@@ -190,7 +191,7 @@ export function registerSnapshotTools(
             // does not expose an atomic revision precondition on socket updates.
             const latestRegistered = await assertActiveDocument(socket, workspaceId, docId);
             const latest = await readNativeDocument(socket, workspaceId, docId, latestRegistered);
-            latest.doc.destroy();
+            disposeSnapshotDoc(latest.doc);
             if (latest.revision !== input.expectedRevision) {
               return staleRevision(workspaceId, docId, input.expectedRevision, latest.revision);
             }
@@ -205,7 +206,7 @@ export function registerSnapshotTools(
                 assertNativeSnapshotContent(observed.doc, source);
                 return snapshotResult({ ...result, status: "reverted", revision: observed.revision });
               } finally {
-                observed.doc.destroy();
+                disposeSnapshotDoc(observed.doc);
               }
             } catch {
               throw new ToolFailure(
@@ -215,10 +216,10 @@ export function registerSnapshotTools(
               );
             }
           } finally {
-            current.doc.destroy();
+            disposeSnapshotDoc(current.doc);
           }
         } finally {
-          source.destroy();
+          disposeSnapshotDoc(source);
         }
       });
     },

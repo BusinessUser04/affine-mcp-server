@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { captureDocUpdate } from "./docUpdate.js";
 import * as Y from "yjs";
+import { disposeSnapshotDoc } from "./disposeDoc.js";
 
 import { ToolFailure } from "./mcp.js";
 import { loadDoc, pushDocUpdate, type WorkspaceSocket } from "../ws.js";
@@ -111,7 +112,7 @@ async function loadExplorerIconDoc(
     if (doc.store.pendingStructs || doc.store.pendingDs) throw unconfirmed();
     return doc;
   } catch {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
     throw unconfirmed();
   }
 }
@@ -164,7 +165,7 @@ export async function setExplorerIcon(
     );
     return result;
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
   }
 }
 
@@ -181,6 +182,6 @@ export async function getExplorerIcon(
   try {
     return { key, icon: readIcon(doc, key) };
   } finally {
-    doc.destroy();
+    disposeSnapshotDoc(doc);
   }
 }
