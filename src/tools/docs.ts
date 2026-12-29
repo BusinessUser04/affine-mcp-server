@@ -30,7 +30,8 @@ import {
   requireMatchingConfirmation,
 } from "../util/inputSchemas.js";
 import { secureAffineId, secureRandomInt31 } from "../util/random.js";
-import { documentRevision, isDocumentRegistered } from "../util/documentRevision.js";
+import { documentRevision, isDocumentRegistered, loadRevisionCheckedDocument } from "../util/documentRevision.js";
+import { sameSnapshotRevisionHandler } from "../toolCoordination.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
   wsUrlFromGraphQLEndpoint,
@@ -799,6 +800,7 @@ type AppendPlacement = {
 type AppendBlockInput = {
   workspaceId?: string;
   docId: string;
+  expectedRevision?: string;
   type: string;
   text?: string | TextDelta[];
   url?: string;
@@ -3539,17 +3541,16 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let doc: Y.Doc | null = null;
     try {
       await joinWorkspace(socket, workspaceId);
 
-      const doc = new Y.Doc();
-      const snapshot = await loadDoc(socket, workspaceId, normalized.docId);
-      if (!snapshot.missing) {
+      doc = await loadRevisionCheckedDocument(socket, workspaceId, normalized.docId, parsed.expectedRevision);
+      if (!doc) {
         throw new Error(
           `Document ${normalized.docId} was not found in workspace ${workspaceId}.`,
         );
       }
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
 
       const prevSV = Y.encodeStateVector(doc);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
@@ -3614,6 +3615,7 @@ export function registerDocTools(
         ...(warnings.length ? { warnings } : {}),
       };
     } finally {
+      if (doc) disposeSnapshotDoc(doc);
       socket.disconnect();
     }
   }
@@ -7035,6 +7037,7 @@ export function registerDocTools(
   const appendBlockHandler = async (parsed: {
     workspaceId?: string;
     docId: string;
+    expectedRevision?: string;
     type: string;
     text?: string | TextDelta[];
     url?: string;
@@ -7160,7 +7163,7 @@ export function registerDocTools(
           .describe("Optional insertion target/position"),
       },
     },
-    appendBlockHandler as any
+    sameSnapshotRevisionHandler(appendBlockHandler as any)
   );
 
   const exportDocMarkdownHandler = async (parsed: {
@@ -8941,62 +8944,62 @@ export function registerDocTools(
     workspaceId: string,
     docId: string,
     databaseBlockId: string,
+    expectedRevision?: string,
   ): Promise<DatabaseDocContext> {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    await joinWorkspace(socket, workspaceId);
+    let doc: Y.Doc | null = null;
+    try {
+      await joinWorkspace(socket, workspaceId);
+      doc = await loadRevisionCheckedDocument(socket, workspaceId, docId, expectedRevision);
+      if (!doc) throw new Error("Document not found");
 
-    const doc = new Y.Doc();
-    const snapshot = await loadDoc(socket, workspaceId, docId);
-    if (!snapshot.missing) {
-      socket.disconnect();
-      throw new Error("Document not found");
-    }
-    Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      const prevSV = Y.encodeStateVector(doc);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      const dbBlock = findBlockById(blocks, databaseBlockId);
+      if (!dbBlock) {
+        throw new Error(`Database block '${databaseBlockId}' not found`);
+      }
+      const dbFlavour = dbBlock.get("sys:flavour");
+      if (dbFlavour !== "affine:database") {
+        throw new Error(`Block '${databaseBlockId}' is not a database (flavour: ${dbFlavour})`);
+      }
 
-    const prevSV = Y.encodeStateVector(doc);
-    const blocks = doc.getMap("blocks") as Y.Map<any>;
-    const dbBlock = findBlockById(blocks, databaseBlockId);
-    if (!dbBlock) {
-      socket.disconnect();
-      throw new Error(`Database block '${databaseBlockId}' not found`);
-    }
-    const dbFlavour = dbBlock.get("sys:flavour");
-    if (dbFlavour !== "affine:database") {
-      socket.disconnect();
-      throw new Error(`Block '${databaseBlockId}' is not a database (flavour: ${dbFlavour})`);
-    }
+      const cellsMap = dbBlock.get("prop:cells") as Y.Map<any>;
+      if (!(cellsMap instanceof Y.Map)) {
+        throw new Error("Database block has no cells map");
+      }
 
-    const cellsMap = dbBlock.get("prop:cells") as Y.Map<any>;
-    if (!(cellsMap instanceof Y.Map)) {
+      const lookup = buildDatabaseColumnLookup(readColumnDefs(dbBlock));
+      return {
+        socket,
+        doc,
+        prevSV,
+        blocks,
+        dbBlock,
+        cellsMap,
+        ...lookup,
+      };
+    } catch (error) {
+      if (doc) disposeSnapshotDoc(doc);
       socket.disconnect();
-      throw new Error("Database block has no cells map");
+      throw error;
     }
-
-    const lookup = buildDatabaseColumnLookup(readColumnDefs(dbBlock));
-    return {
-      socket,
-      doc,
-      prevSV,
-      blocks,
-      dbBlock,
-      cellsMap,
-      ...lookup,
-    };
   }
 
   // ADD DATABASE ROW
   const addDatabaseRowHandler = async (parsed: {
     workspaceId?: string;
     docId: string;
+    expectedRevision?: string;
     databaseBlockId: string;
     cells: Record<string, unknown>;
     linkedDocId?: string;
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId, parsed.expectedRevision);
     try {
       const creatorId = await fetchCurrentUserId(gql);
       const rowBlockId = addDatabaseRowToBlock({
@@ -9021,6 +9024,7 @@ export function registerDocTools(
         linkedDocId: parsed.linkedDocId || null,
       });
     } finally {
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -9037,7 +9041,7 @@ export function registerDocTools(
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
     },
-    addDatabaseRowHandler as any
+    sameSnapshotRevisionHandler(addDatabaseRowHandler as any)
   );
 
   const deleteDatabaseRowHandler = async (parsed: {
@@ -9235,6 +9239,7 @@ export function registerDocTools(
   const updateDatabaseRowHandler = async (parsed: {
     workspaceId?: string;
     docId: string;
+    expectedRevision?: string;
     databaseBlockId: string;
     rowBlockId: string;
     cells: Record<string, unknown>;
@@ -9243,7 +9248,7 @@ export function registerDocTools(
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
+    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId, parsed.expectedRevision);
     try {
       const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, parsed.databaseBlockId, parsed.rowBlockId);
       const rowCells = ensureDatabaseRowCells(ctx.cellsMap, parsed.rowBlockId);
@@ -9280,6 +9285,7 @@ export function registerDocTools(
         cellCount: Object.keys(parsed.cells).length,
       });
     } finally {
+      disposeSnapshotDoc(ctx.doc);
       ctx.socket.disconnect();
     }
   };
@@ -9298,7 +9304,7 @@ export function registerDocTools(
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
     },
-    updateDatabaseRowHandler as any
+    sameSnapshotRevisionHandler(updateDatabaseRowHandler as any)
   );
 
   const composeDatabaseFromIntentCore = async (parsed: {
